@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- `sqlalchemy[asyncio]` is now a declared dependency. The package imports
+  SQLAlchemy's asyncio extension at import time, which needs `greenlet`;
+  SQLAlchemy 2.1 no longer installs it by default, so a clean install raised
+  `ImportError` on `import sqlmodel_crud_utils`.
+
 ## [0.4.0] - 2026-10-11
 
 ### Fixed
