@@ -366,7 +366,7 @@ async def test_async_insert_data_rows_failure_all_fallback_fail(
         success, result = await async_insert_data_rows(data_rows, mock_session)
 
     # Assert
-    assert success == (False,)  # Special return value for all fallback fails
+    assert success is False
     assert len(result["success"]) == 0
     assert len(result["failed"]) == 2
     assert result["failed"] == data_rows
@@ -654,9 +654,7 @@ async def test_async_get_rows_within_id_list_found(async_session: AsyncSession):
     results = results_proxy.all()
 
     # Assert: Check success and that the correct rows were found
-    assert (
-        success is True
-    )  # Should be true if the query ran, even if results were empty
+    assert success is True
     assert len(results) == len(ids_to_find)
     assert {row.id for row in results} == set(ids_to_find)
 
@@ -678,10 +676,8 @@ async def test_async_get_rows_within_id_list_not_found(
     # FIX: Remove redundant .scalars()
     results = results_proxy.all()
 
-    # Assert: Check success (should be True as query ran) and empty results
-    assert (
-        success is True
-    )  # The function's success indicates query execution, not finding rows
+    # Assert: success means rows were found, as in the sync version
+    assert success is False
     assert results == []
 
 

@@ -1,6 +1,6 @@
 # 0003. Provide transaction context managers
 
-- Status: accepted
+- Status: accepted (amended by 0019: write helpers use savepoints inside a block)
 - Date: 2026-02-16
 
 ## Context

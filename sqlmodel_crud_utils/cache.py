@@ -342,7 +342,7 @@ def query_slot(
 ) -> tuple[CacheBackend, str, str] | None:
     """Return ``(backend, namespace, key)`` for a builder terminal, or
     ``None`` when this call must go straight to the database."""
-    backend = active_backend(eligible)
+    backend = active_backend(eligible, session)
     if backend is None:
         return None
     key = statement_key(session, model, op, stmnt)
@@ -412,9 +412,36 @@ def invalidate_cache(model: type[SQLModel] | None = None) -> None:
         logger.error(f"Cache invalidation failed: {type(e), e}")
 
 
-def active_backend(use_cache: bool) -> CacheBackend | None:
-    """Return the backend when this call should use the cache."""
-    return _backend if use_cache else None
+TRANSACTION_WRITES = "sqlmodel_crud_utils.transaction.writes"
+
+
+class TransactionWrites(set):
+    """Models written in a ``transaction()`` block.
+
+    ``lost`` holds the error of a savepoint that could not be released or
+    rolled back: the database has ended the transaction, earlier writes
+    included, so the block must not commit.
+    """
+
+    lost: BaseException | None = None
+
+
+def transaction_writes(session: Any) -> TransactionWrites | None:
+    """Models written so far in the enclosing ``transaction()`` block, or
+    ``None`` when ``session`` is not inside one (ADR-0019)."""
+    info = getattr(getattr(session, "sync_session", session), "info", None)
+    return info.get(TRANSACTION_WRITES) if isinstance(info, dict) else None
+
+
+def active_backend(use_cache: bool, session: Any = None) -> CacheBackend | None:
+    """Return the backend when this call should use the cache.
+
+    Reads inside a ``transaction()`` block bypass it: the block sees its own
+    uncommitted writes, which must be neither missed nor cached.
+    """
+    if not use_cache or transaction_writes(session) is not None:
+        return None
+    return _backend
 
 
 def lookup(backend: CacheBackend, namespace: str, key: str) -> Any | None:

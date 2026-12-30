@@ -31,7 +31,7 @@ Options rejected and why. Omit the section if there are none.
 |---|---|---|
 | [0001](0001-export-public-api-from-package-root.md) | Export the public API from the package root | accepted |
 | [0002](0002-use-custom-exception-hierarchy.md) | Use a custom exception hierarchy | accepted |
-| [0003](0003-provide-transaction-context-managers.md) | Provide transaction context managers | accepted |
+| [0003](0003-provide-transaction-context-managers.md) | Provide transaction context managers | accepted (amended by 0019: write helpers use savepoints inside a block) |
 | [0004](0004-provide-audit-trail-mixins.md) | Provide audit trail mixins | accepted (amended by 0017: bulk writes refresh `updated_at`) |
 | [0005](0005-support-soft-delete-via-mixin.md) | Support soft delete via a mixin | accepted (amended by 0017: opt-in bulk soft delete) |
 | [0006](0006-add-lifecycle-hooks.md) | Add lifecycle hooks | proposed |
@@ -47,6 +47,7 @@ Options rejected and why. Omit the section if there are none.
 | [0016](0016-let-bulk-upsert-restrict-updated-columns.md) | Let bulk_upsert_mappings restrict the columns updated on conflict | accepted (amends 0011 and 0012) |
 | [0017](0017-give-bulk-deletes-an-opt-in-soft-delete-mode.md) | Give bulk deletes an opt-in soft-delete mode and correct the mixin docs | accepted (amends 0004, 0005, 0011 and 0012) |
 | [0018](0018-bind-mixin-timestamps-as-naive-utc-and-validate-upsert-payloads.md) | Bind mixin timestamps as naive UTC and validate upsert payloads | accepted (amends 0004, 0005, 0012 and 0016) |
+| [0019](0019-run-write-helpers-in-savepoints-inside-transaction.md) | Run write helpers in savepoints inside transaction() | accepted (amends 0003 and 0012) |
 
 ## Provenance
 

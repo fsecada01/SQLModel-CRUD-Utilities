@@ -37,7 +37,7 @@ def test_valid_dialect_still_returns_insert():
 
 
 @pytest.mark.parametrize("module", ["sync", "a_sync"])
-def test_import_without_dialect_fails_clearly(module, tmp_path):
+def test_import_without_dialect_works(module, tmp_path):
     env = {k: v for k, v in os.environ.items() if k != "SQL_DIALECT"}
     env["PYTHONPATH"] = str(REPO_ROOT)
     proc = subprocess.run(
@@ -47,9 +47,7 @@ def test_import_without_dialect_fails_clearly(module, tmp_path):
         capture_output=True,
         text=True,
     )
-    assert proc.returncode != 0
-    assert "SQL_DIALECT" in proc.stderr
-    assert "sqlalchemy.dialects.None" not in proc.stderr
+    assert proc.returncode == 0, proc.stderr
 
 
 @pytest.fixture

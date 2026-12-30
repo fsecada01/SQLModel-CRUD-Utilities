@@ -1,0 +1,294 @@
+"""Write helpers inside ``transaction()`` / ``a_transaction()`` (ADR-0019).
+
+Every scenario runs against the sync and the async API. Results are checked
+through a second connection, so uncommitted rows are not counted.
+"""
+
+import asyncio
+import inspect
+from types import SimpleNamespace
+
+import pytest
+import pytest_asyncio
+from sqlalchemy import Column, String, create_engine
+from sqlalchemy.ext.asyncio import create_async_engine
+from sqlmodel import Field, Session, SQLModel, select
+from sqlmodel.ext.asyncio.session import AsyncSession
+
+import sqlmodel_crud_utils as scu
+from sqlmodel_crud_utils import a_sync, sync
+
+
+class Account(SQLModel, table=True):
+    __tablename__ = "atomicity_account"
+
+    id: int | None = Field(default=None, primary_key=True)
+    name: str = Field(unique=True)
+
+
+class Fragile(SQLModel, table=True):
+    """A duplicate ``code`` makes SQLite roll back the whole transaction."""
+
+    __tablename__ = "atomicity_fragile"
+
+    id: int | None = Field(default=None, primary_key=True)
+    code: str = Field(
+        sa_column=Column(
+            String, unique=True, sqlite_on_conflict_unique="ROLLBACK"
+        )
+    )
+
+
+class Abort(Exception):
+    pass
+
+
+async def _await(value):
+    return await value if inspect.isawaitable(value) else value
+
+
+class _SyncBlock:
+    """Lets the scenarios use ``async with`` for the sync manager too."""
+
+    def __init__(self, session):
+        self._cm = scu.transaction(session)
+
+    async def __aenter__(self):
+        return self._cm.__enter__()
+
+    async def __aexit__(self, *exc):
+        return self._cm.__exit__(*exc)
+
+
+@pytest_asyncio.fixture(params=["sync", "async"])
+async def env(request, tmp_path):
+    path = tmp_path / "atomicity.sqlite"
+    engine = create_engine(f"sqlite:///{path}")
+    SQLModel.metadata.create_all(engine)
+    with Session(engine) as seed:
+        seed.add(Account(id=1, name="seed"))
+        seed.commit()
+
+    def names():
+        with Session(engine) as other:
+            return sorted(other.exec(select(Account.name)).all())
+
+    if request.param == "sync":
+        with Session(engine) as session:
+            yield SimpleNamespace(
+                api=sync, s=session, block=_SyncBlock, names=names
+            )
+    else:
+        a_engine = create_async_engine(f"sqlite+aiosqlite:///{path}")
+        async with AsyncSession(a_engine) as session:
+            yield SimpleNamespace(
+                api=a_sync, s=session, block=scu.a_transaction, names=names
+            )
+        await a_engine.dispose()
+    engine.dispose()
+
+
+WRITES = {
+    "write_row": lambda e: e.api.write_row(Account(name="new"), e.s),
+    "insert_data_rows": lambda e: e.api.insert_data_rows(
+        [Account(name="new"), Account(name="new2")], e.s
+    ),
+    "insert_data_rows_generator": lambda e: e.api.insert_data_rows(
+        (Account(name=n) for n in ("new", "new2")), e.s
+    ),
+    "get_one_or_create": lambda e: e.api.get_one_or_create(
+        e.s, Account, name="new"
+    ),
+    "update_row": lambda e: e.api.update_row(1, {"name": "new"}, e.s, Account),
+    "delete_row": lambda e: e.api.delete_row(1, e.s, Account),
+    "bulk_update_rows": lambda e: e.api.bulk_update_rows(
+        [1], {"name": "new"}, e.s, Account
+    ),
+    "delete_rows_within_id_list": lambda e: e.api.delete_rows_within_id_list(
+        [1], e.s, Account
+    ),
+    "bulk_upsert_mappings": lambda e: e.api.bulk_upsert_mappings(
+        [{"id": 1, "name": "new"}], e.s, Account
+    ),
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("write", WRITES.values(), ids=WRITES.keys())
+async def test_exception_after_helper_rolls_back(env, write):
+    with pytest.raises(scu.TransactionError):
+        async with env.block(env.s):
+            await _await(write(env))
+            assert env.names() == ["seed"]  # nothing committed yet
+            raise Abort
+
+    assert env.names() == ["seed"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("write", WRITES.values(), ids=WRITES.keys())
+async def test_block_commits_helper_writes(env, write):
+    async with env.block(env.s):
+        await _await(write(env))
+
+    assert env.names() != ["seed"]
+
+
+@pytest.mark.asyncio
+async def test_row_is_usable_inside_the_block(env):
+    async with env.block(env.s) as tx:
+        ok, row = await _await(env.api.write_row(Account(name="a"), tx))
+        assert ok and row.id is not None
+        ok, row = await _await(
+            env.api.update_row(row.id, {"name": "b"}, tx, Account)
+        )
+        assert ok and row.name == "b"
+
+    assert env.names() == ["b", "seed"]
+
+
+@pytest.mark.asyncio
+async def test_failed_helper_undoes_only_its_own_write(env):
+    async with env.block(env.s) as tx:
+        assert (await _await(env.api.write_row(Account(name="a"), tx)))[0]
+        failed = await _await(env.api.write_row(Account(name="a"), tx))
+        assert failed == (False, None)
+        ok, row = await _await(
+            env.api.update_row(1, {"name": "a"}, tx, Account)
+        )
+        assert ok is False and row is not None
+        status, info = await _await(
+            env.api.insert_data_rows([Account(name="a"), Account(name="b")], tx)
+        )
+        assert status is True
+        assert [len(info["success"]), len(info["failed"])] == [1, 1]
+        with pytest.raises(Exception, match="UNIQUE"):
+            await _await(
+                env.api.bulk_update_rows([1], {"name": "a"}, tx, Account)
+            )
+
+    assert env.names() == ["a", "b", "seed"]
+
+
+@pytest.mark.asyncio
+async def test_raising_on_a_failed_helper_abandons_the_block(env):
+    with pytest.raises(scu.TransactionError):
+        async with env.block(env.s) as tx:
+            await _await(env.api.write_row(Account(name="a"), tx))
+            ok, _ = await _await(env.api.write_row(Account(name="a"), tx))
+            if not ok:
+                raise Abort
+
+    assert env.names() == ["seed"]
+
+
+@pytest.mark.asyncio
+async def test_failure_of_earlier_pending_work_ends_the_block(env):
+    """The helper cannot report this as its own failure and carry on."""
+    with pytest.raises(scu.TransactionError):
+        async with env.block(env.s) as tx:
+            await _await(env.api.write_row(Account(name="a"), tx))
+            tx.add(Account(name="seed"))
+            await _await(env.api.write_row(Account(name="b"), tx))
+
+    assert env.names() == ["seed"]
+
+
+@pytest.mark.asyncio
+async def test_transaction_lost_in_the_database_ends_the_block(env):
+    """Some database errors end the whole transaction, savepoint included."""
+    with pytest.raises(scu.TransactionError):
+        async with env.block(env.s) as tx:
+            await _await(env.api.write_row(Account(name="a"), tx))
+            await _await(env.api.write_row(Fragile(code="x"), tx))
+            await _await(env.api.write_row(Fragile(code="x"), tx))
+            await _await(env.api.write_row(Account(name="b"), tx))
+
+    assert env.names() == ["seed"]
+
+
+@pytest.mark.asyncio
+async def test_unknown_field_still_raises(env):
+    async with env.block(env.s) as tx:
+        await _await(env.api.write_row(Account(name="a"), tx))
+        with pytest.raises(ValueError):
+            await _await(env.api.update_row(1, {"nope": 1}, tx, Account))
+
+    assert env.names() == ["a", "seed"]
+
+
+@pytest.mark.asyncio
+async def test_failed_history_read_keeps_earlier_writes(env):
+    async with env.block(env.s) as tx:
+        await _await(env.api.write_row(Account(name="a"), tx))
+        # The change_history table does not exist.
+        found = await _await(env.api.get_change_history(tx, Account, 1))
+        assert found == (False, [])
+
+    assert env.names() == ["a", "seed"]
+
+
+@pytest.mark.asyncio
+async def test_helpers_commit_again_after_the_block(env):
+    async with env.block(env.s):
+        pass
+    await _await(env.api.write_row(Account(name="after"), env.s))
+    assert env.names() == ["after", "seed"]
+
+    with pytest.raises(scu.TransactionError):
+        async with env.block(env.s):
+            raise Abort
+    await _await(env.api.write_row(Account(name="after2"), env.s))
+    assert env.names() == ["after", "after2", "seed"]
+
+
+@pytest.mark.asyncio
+async def test_cancellation_rolls_back_and_is_not_wrapped(env):
+    with pytest.raises(asyncio.CancelledError):
+        async with env.block(env.s) as tx:
+            await _await(env.api.write_row(Account(name="a"), tx))
+            raise asyncio.CancelledError
+
+    await _await(env.s.commit())
+    assert env.names() == ["seed"]
+
+
+@pytest.fixture
+def cache():
+    scu.configure_cache(scu.InMemoryCache())
+    yield
+    scu.configure_cache(None)
+
+
+async def _cached_name(env):
+    _, row = await _await(env.api.get_row(1, env.s, Account, use_cache=True))
+    return row.name
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bulk", [False, True])
+async def test_cache_inside_and_after_the_block(env, cache, bulk):
+    assert await _cached_name(env) == "seed"
+    async with env.block(env.s) as tx:
+        if bulk:
+            await _await(
+                env.api.bulk_update_rows([1], {"name": "new"}, tx, Account)
+            )
+        else:
+            await _await(env.api.update_row(1, {"name": "new"}, tx, Account))
+        # A later failure must not forget which models were written.
+        await _await(env.api.write_row(Account(id=1, name="x"), tx))
+        assert await _cached_name(env) == "new"
+
+    assert await _cached_name(env) == "new"
+
+
+@pytest.mark.asyncio
+async def test_rolled_back_value_is_not_cached(env, cache):
+    with pytest.raises(scu.TransactionError):
+        async with env.block(env.s) as tx:
+            await _await(env.api.update_row(1, {"name": "new"}, tx, Account))
+            assert await _cached_name(env) == "new"
+            raise Abort
+
+    assert await _cached_name(env) == "seed"

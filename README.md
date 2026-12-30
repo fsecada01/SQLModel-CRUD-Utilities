@@ -132,8 +132,10 @@ Safer database operations with automatic commit and rollback:
 from sqlmodel_crud_utils import transaction, write_row, update_row
 
 with transaction(session) as tx:
-    user = write_row(User(name="Alice"), tx)
-    update_row(user.id, {"email": "alice@example.com"}, User, tx)
+    ok, user = write_row(User(name="Alice"), tx)
+    if not ok:  # failures are returned, not raised
+        raise ValueError("user not written")
+    update_row(user.id, {"email": "alice@example.com"}, tx, User)
     # Automatically commits on success, rolls back on error
 ```
 
@@ -178,7 +180,7 @@ product.restore()                  # Restore it
     -   `update_row`: Updates fields of an existing row.
     -   `delete_row`: Deletes a row by primary key.
     -   `write_row`: Inserts a single new row.
-    -   `insert_data_rows`: Inserts multiple new rows with fallback for individual insertion on bulk failure.
+    -   `insert_data_rows`: Inserts multiple new rows with fallback for individual insertion on bulk failure. The status is `False` only when no row was written, so check `failed` too.
     -   `bulk_upsert_mappings`: Performs bulk insert-or-update operations (dialect-aware). Pass `update_columns=[...]` to write only those columns on conflict.
 -   **Custom Exception Hierarchy:** Detailed exceptions for better error handling and debugging.
 -   **Transaction Context Managers:** Safe transaction handling with automatic commit/rollback.
@@ -270,14 +272,14 @@ product.restore()                  # Restore it
 
 ###  Configuration
 
-This package requires the `SQL_DIALECT` environment variable to be set for the `upsert` functionality to work correctly across different database backends.
+`bulk_upsert_mappings` / `a_bulk_upsert_mappings` need the `SQL_DIALECT` environment variable. Nothing else does, and importing the package without it works.
 
 Set it in your environment:
 ```bash
 export SQL_DIALECT=postgresql # or sqlite
 ```
 
-Or add it to a `.env` file in your project root (will be loaded automatically via `python-dotenv`):
+Or add it to a `.env` file in your project root (only this key is read from it; your process environment is not changed, so load the file yourself if your app needs its other settings):
 
 ```.env
 SQL_DIALECT=postgresql
@@ -403,15 +405,21 @@ except RecordNotFoundError as e:
 
 **Synchronous:**
 ```python
-from sqlmodel_crud_utils import transaction, write_row, update_row
+from sqlmodel_crud_utils import (
+    TransactionError, transaction, write_row, update_row
+)
 
 with Session(engine) as session:
     try:
         with transaction(session) as tx:
-            # All operations succeed together or all are rolled back
-            user = write_row(User(name="Alice", email="alice@example.com"), tx)
-            profile = write_row(Profile(user_id=user.id, bio="Developer"), tx)
-            update_row(user.id, {"verified": True}, User, tx)
+            # Nothing is committed until the block ends without an exception
+            ok, user = write_row(User(name="Alice", email="alice@example.com"), tx)
+            if not ok:
+                raise ValueError("user not written")
+            ok, profile = write_row(Profile(user_id=user.id, bio="Developer"), tx)
+            if not ok:
+                raise ValueError("profile not written")
+            update_row(user.id, {"verified": True}, tx, User)
             # Automatically commits here if no exceptions
     except TransactionError as e:
         print(f"Transaction failed: {e}")
@@ -420,7 +428,9 @@ with Session(engine) as session:
 
 **Asynchronous:**
 ```python
-from sqlmodel_crud_utils import a_transaction, a_write_row, a_update_row
+from sqlmodel_crud_utils import (
+    TransactionError, a_transaction, a_write_row, a_update_row
+)
 from sqlmodel.ext.asyncio.session import AsyncSession
 from sqlalchemy.ext.asyncio import create_async_engine
 
@@ -429,13 +439,24 @@ async_engine = create_async_engine("sqlite+aiosqlite:///./mydatabase.db")
 async with AsyncSession(async_engine) as session:
     try:
         async with a_transaction(session) as tx:
-            user = await a_write_row(User(name="Bob"), tx)
-            await a_update_row(user.id, {"email": "bob@example.com"}, User, tx)
+            ok, user = await a_write_row(User(name="Bob"), tx)
+            if not ok:
+                raise ValueError("user not written")
+            await a_update_row(user.id, {"email": "bob@example.com"}, tx, User)
             # Automatically commits here if no exceptions
     except TransactionError as e:
         print(f"Transaction failed: {e}")
         # Automatically rolled back
 ```
+
+**Inside the block:**
+
+- The write helpers do not commit. Each one runs in a savepoint, and everything
+  is committed together when the block ends.
+- A helper that fails still returns its failure value (`write_row` returns
+  `(False, None)`) and undoes only its own write. The block carries on and
+  commits the rest, so check the first value and raise to roll everything back.
+- `use_cache=True` is ignored, because the block must see its own writes.
 
 #### Using AuditMixin
 
@@ -457,7 +478,7 @@ class User(SQLModel, AuditMixin, table=True):
 with Session(engine) as session:
     # Create user with audit tracking
     user = User(name="Alice", email="alice@example.com", created_by="admin")
-    user = write_row(user, session)
+    ok, user = write_row(user, session)
 
     # created_at is automatically set to current UTC time
     print(f"User created at: {user.created_at}")
@@ -491,7 +512,7 @@ class Product(SQLModel, SoftDeleteMixin, table=True):
 with Session(engine) as session:
     # Create product
     product = Product(name="Widget", price=9.99)
-    product = write_row(product, session)
+    ok, product = write_row(product, session)
 
     # Soft delete the product
     product.soft_delete(user="admin")
@@ -529,7 +550,7 @@ class Order(SQLModel, AuditMixin, SoftDeleteMixin, table=True):
 
 with Session(engine) as session:
     order = Order(customer_id=1, total=99.99, created_by="system")
-    order = write_row(order, session)
+    ok, order = write_row(order, session)
 
     # Track creation
     print(f"Order created at {order.created_at} by {order.created_by}")

@@ -5,6 +5,7 @@ import os
 from typing import Any, Iterator, Sequence
 
 from dateutil.parser import parse as date_parse
+from dotenv import dotenv_values, find_dotenv
 from sqlalchemy import false, func
 from sqlalchemy import inspect as sa_inspect
 from sqlalchemy import or_
@@ -63,6 +64,29 @@ def get_sql_dialect_import(dialect: str):
             f"SQL_DIALECT={name!r} is not a SQLAlchemy dialect with insert "
             "support. Use a name such as 'postgresql', 'sqlite' or 'mysql'."
         ) from exc
+
+
+# Callers may set SQL_DIALECT only while importing the package.
+_IMPORT_DIALECT = os.environ.get("SQL_DIALECT")
+
+
+def upsert(model: Any):
+    """
+    Return the ``insert`` construct of the configured dialect for ``model``.
+
+    The dialect comes from the ``SQL_DIALECT`` environment variable as it was
+    when the package was imported, else as it is now, else from that one key
+    of the nearest ``.env`` file. ``os.environ`` is never changed.
+
+    :param model: SQLModel table class.
+    :raises ValueError: See ``get_sql_dialect_import``.
+    """
+    dialect = (
+        _IMPORT_DIALECT
+        or get_val("SQL_DIALECT")
+        or dotenv_values(find_dotenv()).get("SQL_DIALECT")
+    )
+    return get_sql_dialect_import(dialect)(model)
 
 
 def is_date(val: str, fuzzy: bool = False):
