@@ -14,6 +14,7 @@ Helpers also report failure by returning a value, after calling `session.rollbac
 - If the failure cost the whole transaction (the session is inactive, or the savepoint could not be released or rolled back), the block raises `TransactionError` instead of committing what is left.
 - Earlier unflushed work is flushed before the savepoint. When the helper's own row is already in the session (modified, added, or linked to a parent), that flush is held back until the savepoint is open, so the row's failure stays inside it. If other unflushed work is then lost with the row, the block raises `TransactionError`.
 - On SQLite, `BEGIN` is sent before the first savepoint when the driver has no open transaction. Python's `sqlite3` driver does not do it for `SAVEPOINT`, and releasing an outermost savepoint commits. With the driver's `autocommit=True` it is not sent, because `commit()` does nothing in that mode; each helper then commits on its own and the block is not atomic.
+- With SQLAlchemy's `AUTOCOMMIT` isolation level, databases other than SQLite have no transaction to hold a savepoint, and PostgreSQL rejects `SAVEPOINT`. Helpers then commit and roll back as they do outside a block, which is also not atomic.
 - The cache is bypassed inside the block and the written models are invalidated when it ends, committed or not.
 
 ## Consequences

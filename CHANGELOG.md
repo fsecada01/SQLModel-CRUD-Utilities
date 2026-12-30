@@ -26,8 +26,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   savepoint inside the block and are committed together at the end. A failed
   helper still returns its failure value and undoes only its own write
   (ADR-0019); if other unflushed work is lost with it, the block raises
-  `TransactionError`. Outside the block nothing changes. SQLite engines
-  opened with the driver's `autocommit=True` still commit every write.
+  `TransactionError`. Outside the block nothing changes. Engines in
+  autocommit mode (`isolation_level="AUTOCOMMIT"` except on SQLite, or the
+  SQLite driver's `autocommit=True`) still commit every write.
 - `transaction()` / `a_transaction()` also roll back on cancellation and
   `KeyboardInterrupt`, which are re-raised unwrapped.
 - `insert_data_rows` / `a_insert_data_rows` return the status `False` when every

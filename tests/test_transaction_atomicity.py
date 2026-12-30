@@ -11,13 +11,19 @@ from types import SimpleNamespace
 
 import pytest
 import pytest_asyncio
-from sqlalchemy import Column, String, create_engine
-from sqlalchemy.ext.asyncio import create_async_engine
+from sqlalchemy import Column, String, create_engine, event
+from sqlalchemy.ext.asyncio import (
+    async_scoped_session,
+    async_sessionmaker,
+    create_async_engine,
+)
+from sqlalchemy.orm import scoped_session, sessionmaker
 from sqlmodel import Field, Relationship, Session, SQLModel, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 import sqlmodel_crud_utils as scu
 from sqlmodel_crud_utils import a_sync, sync
+from sqlmodel_crud_utils.transactions import a_savepoint, savepoint
 
 
 class Account(SQLModel, table=True):
@@ -430,4 +436,136 @@ async def test_driver_autocommit_keeps_the_writes(tmp_path, mode):
 
     with Session(engine) as other:
         assert other.exec(select(Account.name)).all() == ["a"]
+    engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_timeout_that_drops_unrelated_pending_work_ends_the_block(env):
+    if env.api is sync:
+        pytest.skip("covered by the interrupt test")
+    with pytest.raises(scu.TransactionError):
+        async with env.block(env.s) as tx:
+            row = Account(name="slow")
+            tx.add_all([Account(name="unrelated"), row])
+
+            async def slow_write():
+                async with a_savepoint(tx, Account, rows=[row]):
+                    await asyncio.sleep(30)
+
+            with pytest.raises(asyncio.TimeoutError):
+                await asyncio.wait_for(slow_write(), 0.05)
+            await _await(env.api.write_row(Account(name="later"), tx))
+
+    assert env.names() == ["seed"]
+
+
+@pytest.mark.asyncio
+async def test_interrupt_that_drops_unrelated_pending_work_ends_the_block(env):
+    with pytest.raises(scu.TransactionError):
+        async with env.block(env.s) as tx:
+            row = Account(name="slow")
+            tx.add_all([Account(name="unrelated"), row])
+            with pytest.raises(KeyboardInterrupt):
+                if env.api is sync:
+                    with savepoint(tx, Account, rows=[row]):
+                        raise KeyboardInterrupt
+                else:
+                    async with a_savepoint(tx, Account, rows=[row]):
+                        raise KeyboardInterrupt
+
+    assert env.names() == ["seed"]
+
+
+@pytest_asyncio.fixture(params=["sync", "async"])
+async def scoped(request, tmp_path):
+    """Like ``env``, with a scoped session and access to its engine."""
+    path = tmp_path / "scoped.sqlite"
+    engine = create_engine(f"sqlite:///{path}")
+    SQLModel.metadata.create_all(engine)
+
+    def names():
+        with Session(engine) as other:
+            return sorted(other.exec(select(Account.name)).all())
+
+    if request.param == "sync":
+        session = scoped_session(sessionmaker(engine, class_=Session))
+        yield SimpleNamespace(
+            api=sync, s=session, block=_SyncBlock, names=names
+        )
+        session.remove()
+    else:
+        a_engine = create_async_engine(f"sqlite+aiosqlite:///{path}")
+        session = async_scoped_session(
+            async_sessionmaker(a_engine, class_=AsyncSession),
+            scopefunc=asyncio.current_task,
+        )
+        yield SimpleNamespace(
+            api=a_sync, s=session, block=scu.a_transaction, names=names
+        )
+        await session.remove()
+        await a_engine.dispose()
+    engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_scoped_session(scoped):
+    # The scope is the current task, so everything runs in this one.
+    async with scoped.block(scoped.s) as tx:
+        assert (await _await(scoped.api.write_row(Account(name="a"), tx)))[0]
+        assert scoped.names() == []
+        row = Account(name="a")
+        tx.add(row)
+        result = await _await(scoped.api.write_row(row, tx))
+        assert result == (False, None)
+
+    assert scoped.names() == ["a"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("where", ["engine", "option"])
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_autocommit_isolation_uses_no_savepoint(
+    tmp_path, monkeypatch, mode, where
+):
+    """PostgreSQL rejects SAVEPOINT in this mode, so each write commits.
+
+    SQLite stands in for it here, under another dialect name.
+    """
+    path = tmp_path / "isolation.sqlite"
+    engine = create_engine(f"sqlite:///{path}")
+    SQLModel.metadata.create_all(engine)
+    args = {"isolation_level": "AUTOCOMMIT"} if where == "engine" else {}
+    if mode == "sync":
+        used = create_engine(f"sqlite:///{path}", **args)
+        api, core, block = sync, used, _SyncBlock
+        session = Session(
+            used.execution_options(isolation_level="AUTOCOMMIT")
+            if where == "option"
+            else used
+        )
+    else:
+        used = create_async_engine(f"sqlite+aiosqlite:///{path}", **args)
+        api, core, block = a_sync, used.sync_engine, scu.a_transaction
+        session = AsyncSession(
+            used.execution_options(isolation_level="AUTOCOMMIT")
+            if where == "option"
+            else used
+        )
+    savepoints = []
+    event.listen(core, "savepoint", lambda conn, name: savepoints.append(name))
+    async with block(session) as tx:
+        await _await(api.write_row(Account(name="warm-up"), tx))
+        savepoints.clear()
+        monkeypatch.setattr(core.dialect, "name", "postgresql")
+        assert (await _await(api.write_row(Account(name="a"), tx)))[0]
+        failed = await _await(api.write_row(Account(name="a"), tx))
+        assert failed == (False, None)
+        assert (await _await(api.write_row(Account(name="b"), tx)))[0]
+    await _await(session.close())
+    await _await(used.dispose())
+
+    assert savepoints == []
+    with Session(engine) as other:
+        names = other.exec(select(Account.name)).all()
+    assert {"a", "b"} <= set(names)
     engine.dispose()

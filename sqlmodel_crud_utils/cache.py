@@ -420,10 +420,13 @@ class TransactionWrites(set):
 
     ``lost`` holds the error of a savepoint that could not be released or
     rolled back: the database has ended the transaction, earlier writes
-    included, so the block must not commit.
+    included, so the block must not commit. ``autocommit`` says that the
+    last write went to a connection that cannot use savepoints, so it was
+    committed on its own.
     """
 
     lost: BaseException | None = None
+    autocommit: bool = False
 
 
 def transaction_writes(session: Any) -> TransactionWrites | None:
