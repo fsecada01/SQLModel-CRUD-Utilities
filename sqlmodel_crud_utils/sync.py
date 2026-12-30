@@ -121,7 +121,7 @@ def write_row(data_row: SQLModel, session_inst: Session):
     :return: ``(True, data_row)`` or ``(False, None)``.
     """
     try:
-        with write_scope(session_inst, type(data_row)):
+        with write_scope(session_inst, type(data_row), rows=[data_row]):
             session_inst.add(data_row)
 
         return True, data_row
@@ -152,7 +152,7 @@ def insert_data_rows(data_rows, session_inst: Session):
         data_rows = list(data_rows)
     models = {type(r) for r in data_rows}
     try:
-        with write_scope(session_inst, *models):
+        with write_scope(session_inst, *models, rows=data_rows):
             session_inst.add_all(data_rows)
 
         return True, data_rows

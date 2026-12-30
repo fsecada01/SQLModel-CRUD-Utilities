@@ -6,13 +6,14 @@ through a second connection, so uncommitted rows are not counted.
 
 import asyncio
 import inspect
+import sys
 from types import SimpleNamespace
 
 import pytest
 import pytest_asyncio
 from sqlalchemy import Column, String, create_engine
 from sqlalchemy.ext.asyncio import create_async_engine
-from sqlmodel import Field, Session, SQLModel, select
+from sqlmodel import Field, Relationship, Session, SQLModel, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 import sqlmodel_crud_utils as scu
@@ -37,6 +38,21 @@ class Fragile(SQLModel, table=True):
             String, unique=True, sqlite_on_conflict_unique="ROLLBACK"
         )
     )
+
+
+class Team(SQLModel, table=True):
+    __tablename__ = "atomicity_team"
+
+    id: int | None = Field(default=None, primary_key=True)
+    members: list["Member"] = Relationship()
+
+
+class Member(SQLModel, table=True):
+    __tablename__ = "atomicity_member"
+
+    id: int | None = Field(default=None, primary_key=True)
+    name: str = Field(unique=True)
+    team_id: int | None = Field(default=None, foreign_key="atomicity_team.id")
 
 
 class Abort(Exception):
@@ -292,3 +308,126 @@ async def test_rolled_back_value_is_not_cached(env, cache):
             raise Abort
 
     assert await _cached_name(env) == "seed"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bulk", [False, True])
+async def test_failed_write_of_a_modified_row_keeps_earlier_writes(env, bulk):
+    """The row is already in the session, so any flush would write it."""
+    async with env.block(env.s) as tx:
+        _, row = await _await(env.api.write_row(Account(name="a"), tx))
+        row.name = "seed"
+        if bulk:
+            other = Account(name="b")
+            _, info = await _await(env.api.insert_data_rows([other, row], tx))
+            assert other in info["success"]
+        else:
+            result = await _await(env.api.write_row(row, tx))
+            assert result == (False, None)
+
+    assert env.names() == (["a", "b", "seed"] if bulk else ["a", "seed"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bulk", [False, True])
+async def test_failed_write_of_a_pending_row_keeps_earlier_writes(env, bulk):
+    async with env.block(env.s) as tx:
+        await _await(env.api.write_row(Account(name="a"), tx))
+        row = Account(name="seed")
+        tx.add(row)
+        if bulk:
+            result = await _await(env.api.insert_data_rows([row], tx))
+            assert result == (False, {"success": [], "failed": [row]})
+        else:
+            result = await _await(env.api.write_row(row, tx))
+            assert result == (False, None)
+
+    assert env.names() == ["a", "seed"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["taken", "free"])
+async def test_row_pending_through_a_relationship(env, name):
+    """Appending to a loaded collection puts the row in the session."""
+    async with env.block(env.s) as tx:
+        await _await(env.api.write_row(Account(name="a"), tx))
+        await _await(env.api.write_row(Member(name="taken"), tx))
+        team = Team(members=[])
+        await _await(env.api.write_row(team, tx))
+        row = Member(name=name)
+        team.members.append(row)
+        ok, _ = await _await(env.api.write_row(row, tx))
+        assert ok is (name == "free")
+        if ok:
+            assert row.team_id == team.id
+
+    assert env.names() == ["a", "seed"]
+
+
+@pytest.mark.asyncio
+async def test_saved_pending_and_modified_rows_are_written(env):
+    async with env.block(env.s) as tx:
+        _, row = await _await(env.api.write_row(Account(name="a"), tx))
+        row.name = "a2"
+        assert (await _await(env.api.write_row(row, tx)))[0]
+        pending = Account(name="b")
+        tx.add_all([pending, Account(name="unrelated")])
+        assert (await _await(env.api.write_row(pending, tx)))[0]
+
+    assert env.names() == ["a2", "b", "seed", "unrelated"]
+
+
+@pytest.mark.asyncio
+async def test_failure_that_drops_unrelated_pending_work_ends_the_block(env):
+    """Unflushed work cannot be told apart from the row that failed."""
+    with pytest.raises(scu.TransactionError):
+        async with env.block(env.s) as tx:
+            await _await(env.api.write_row(Account(name="a"), tx))
+            row = Account(name="seed")
+            tx.add_all([Account(name="unrelated"), row])
+            await _await(env.api.write_row(row, tx))
+
+    assert env.names() == ["seed"]
+
+
+@pytest.mark.asyncio
+async def test_cache_is_invalidated_when_a_partly_committed_block_fails(
+    env, cache
+):
+    assert await _cached_name(env) == "seed"
+    with pytest.raises(scu.TransactionError):
+        async with env.block(env.s) as tx:
+            await _await(env.api.update_row(1, {"name": "new"}, tx, Account))
+            await _await(tx.commit())
+            raise Abort
+
+    assert env.names() == ["new"]
+    assert await _cached_name(env) == "new"
+
+
+@pytest.mark.skipif(
+    sys.version_info < (3, 12), reason="sqlite3 has no autocommit argument"
+)
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_driver_autocommit_keeps_the_writes(tmp_path, mode):
+    path = tmp_path / "autocommit.sqlite"
+    args = {"connect_args": {"autocommit": True}}
+    engine = create_engine(f"sqlite:///{path}")
+    SQLModel.metadata.create_all(engine)
+    if mode == "sync":
+        used = create_engine(f"sqlite:///{path}", **args)
+        with Session(used) as session:
+            with scu.transaction(session) as tx:
+                assert scu.write_row(Account(name="a"), tx)[0]
+        used.dispose()
+    else:
+        used = create_async_engine(f"sqlite+aiosqlite:///{path}", **args)
+        async with AsyncSession(used) as session:
+            async with scu.a_transaction(session) as tx:
+                assert (await scu.a_write_row(Account(name="a"), tx))[0]
+        await used.dispose()
+
+    with Session(engine) as other:
+        assert other.exec(select(Account.name)).all() == ["a"]
+    engine.dispose()

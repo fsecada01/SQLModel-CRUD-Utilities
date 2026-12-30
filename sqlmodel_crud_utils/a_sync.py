@@ -127,7 +127,7 @@ async def write_row(data_row: SQLModel, session_inst: AsyncSession):
     :return: ``(True, data_row)`` or ``(False, None)``.
     """
     try:
-        async with a_write_scope(session_inst, type(data_row)):
+        async with a_write_scope(session_inst, type(data_row), rows=[data_row]):
             session_inst.add(data_row)
 
         return True, data_row
@@ -158,7 +158,7 @@ async def insert_data_rows(data_rows, session_inst: AsyncSession):
         data_rows = list(data_rows)
     models = {type(r) for r in data_rows}
     try:
-        async with a_write_scope(session_inst, *models):
+        async with a_write_scope(session_inst, *models, rows=data_rows):
             session_inst.add_all(data_rows)
 
         return True, data_rows

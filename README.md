@@ -456,6 +456,8 @@ async with AsyncSession(async_engine) as session:
 - A helper that fails still returns its failure value (`write_row` returns
   `(False, None)`) and undoes only its own write. The block carries on and
   commits the rest, so check the first value and raise to roll everything back.
+  The exception: if its row was already in the session together with other
+  unflushed work, that work is lost too, so the block raises `TransactionError`.
 - `use_cache=True` is ignored, because the block must see its own writes.
 
 #### Using AuditMixin

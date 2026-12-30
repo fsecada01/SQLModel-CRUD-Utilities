@@ -5,9 +5,15 @@ automatic commit and rollback functionality. These utilities ensure that
 database operations are properly committed on success or rolled back on error.
 """
 
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import (
+    AsyncExitStack,
+    ExitStack,
+    asynccontextmanager,
+    contextmanager,
+)
 from typing import Any, AsyncGenerator, Generator
 
+from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.exc import DBAPIError
 from sqlmodel import Session
 from sqlmodel.ext.asyncio.session import AsyncSession
@@ -46,61 +52,127 @@ def _managed(session: Any) -> Generator[TransactionWrites, None, None]:
             info[TRANSACTION_WRITES] = outer
 
 
-def _prepare_savepoint(session: Session, models: tuple) -> None:
+def _unflushed_work(session: Session, rows: tuple) -> tuple[bool, bool]:
+    """Return whether the session holds unflushed changes that are part of
+    ``rows``, and whether it holds any others.
+
+    An object whose only change is a new link to one of ``rows`` counts as
+    part of them: ``parent.children.append(row)`` changes ``parent`` too.
+    """
+    own = {id(row) for row in rows}
+    pending = [*session.new, *session.deleted]
+    mine = any(id(obj) in own for obj in pending)
+    others = any(id(obj) not in own for obj in pending)
+    for obj in session.dirty:
+        if id(obj) in own:
+            mine = True
+            continue
+        for attr in sa_inspect(obj).attrs:
+            added, _, deleted = attr.history
+            if any(value is not None for value in deleted or ()) or any(
+                id(value) not in own for value in added or ()
+            ):
+                others = True
+            elif added:
+                mine = True
+    return mine, others
+
+
+@contextmanager
+def _hold_flush(session: Session) -> Generator[None, None, None]:
+    """Keep ``begin_nested()`` from flushing before the savepoint exists."""
+    session.flush = lambda *args, **kwargs: None  # type: ignore[method-assign]
+    try:
+        yield
+    finally:
+        del session.flush
+
+
+def _prepare_savepoint(
+    session: Session, models: tuple, rows: tuple
+) -> tuple[bool, bool]:
     """Flush earlier work and make sure a database transaction is open.
+
+    The flush is skipped when it would write ``rows``: outside the savepoint
+    their failure would undo the whole transaction. Returns whether it was
+    skipped, and whether that left other work to be flushed with ``rows``.
 
     Python's ``sqlite3`` driver does not open a transaction for
     ``SAVEPOINT``. Without one, ``RELEASE`` of the first savepoint commits,
-    so ``BEGIN`` is sent explicitly when needed.
+    so ``BEGIN`` is sent explicitly when needed. Not with the driver's
+    ``autocommit=True``: its ``commit()`` would never end that transaction.
     """
-    session.flush()
+    mine, others = _unflushed_work(session, rows)
+    if not mine:
+        session.flush()
     for model in models:
         conn = session.connection(bind_arguments={"mapper": model})
         if conn.dialect.name != "sqlite":
             continue
         driver = conn.connection.driver_connection
+        # aiosqlite keeps the sqlite3 connection in ``_conn``
+        raw = getattr(driver, "_conn", driver)
+        if getattr(raw, "autocommit", None) is True:
+            continue
         if not getattr(driver, "in_transaction", True):
             conn.exec_driver_sql("BEGIN")
+    return mine, mine and others
 
 
-def _savepoint_lost(error: DBAPIError) -> bool:
+def _savepoint_lost(error: Exception) -> bool:
     """Whether the savepoint itself could not be released or rolled back.
 
     That happens when the first error made the database end the whole
     transaction, as a MySQL deadlock or a full SQLite disk does.
     """
+    if not isinstance(error, DBAPIError):
+        return False
     statement = (error.statement or "").lstrip().upper()
     return statement.startswith(("ROLLBACK", "RELEASE"))
 
 
 @contextmanager
-def savepoint(session: Session, *models: Any) -> Generator[None, None, None]:
-    """Run the body in a savepoint inside ``transaction()``, else as is."""
+def savepoint(
+    session: Session, *models: Any, rows: Any = ()
+) -> Generator[None, None, None]:
+    """Run the body in a savepoint inside ``transaction()``, else as is.
+
+    ``rows`` are the objects the body writes. If they fail together with
+    other unflushed work, which the savepoint then drops as well, the block
+    is marked as lost.
+    """
     writes = transaction_writes(session)
     if writes is None:
         yield
         return
-    _prepare_savepoint(session, models)
+    held, mixed = _prepare_savepoint(session, models, tuple(rows))
     # A savepoint rollback clears the flush record, so keep it here first.
     writes.update(written_models(session))
     try:
-        with session.begin_nested():
+        with ExitStack() as stack:
+            if held:
+                with _hold_flush(session):
+                    stack.enter_context(session.begin_nested())
+            else:
+                stack.enter_context(session.begin_nested())
             yield
-    except DBAPIError as e:
-        if _savepoint_lost(e):
+    except Exception as e:
+        if mixed or _savepoint_lost(e):
             writes.lost = e
         raise
     writes.update(written_models(session))
 
 
 @contextmanager
-def write_scope(session: Session, *models: Any) -> Generator[None, None, None]:
+def write_scope(
+    session: Session, *models: Any, rows: Any = ()
+) -> Generator[None, None, None]:
     """Finish the body's writes to ``models``.
 
     Commits and invalidates the cache, or, inside ``transaction()``, releases
     a savepoint and leaves both to the end of the block.
     """
-    with savepoint(session, *models):
+    with savepoint(session, *models, rows=rows):
         yield
     writes = transaction_writes(session)
     if writes is None:
@@ -126,20 +198,27 @@ def undo_write(session: Session) -> None:
 
 @asynccontextmanager
 async def a_savepoint(
-    session: AsyncSession, *models: Any
+    session: AsyncSession, *models: Any, rows: Any = ()
 ) -> AsyncGenerator[None, None]:
     """Async form of ``savepoint``."""
     writes = transaction_writes(session)
     if writes is None:
         yield
         return
-    await session.run_sync(_prepare_savepoint, models)
+    held, mixed = await session.run_sync(
+        _prepare_savepoint, models, tuple(rows)
+    )
     writes.update(written_models(session))
     try:
-        async with session.begin_nested():
+        async with AsyncExitStack() as stack:
+            if held:
+                with _hold_flush(session.sync_session):
+                    await stack.enter_async_context(session.begin_nested())
+            else:
+                await stack.enter_async_context(session.begin_nested())
             yield
-    except DBAPIError as e:
-        if _savepoint_lost(e):
+    except Exception as e:
+        if mixed or _savepoint_lost(e):
             writes.lost = e
         raise
     writes.update(written_models(session))
@@ -147,10 +226,10 @@ async def a_savepoint(
 
 @asynccontextmanager
 async def a_write_scope(
-    session: AsyncSession, *models: Any
+    session: AsyncSession, *models: Any, rows: Any = ()
 ) -> AsyncGenerator[None, None]:
     """Async form of ``write_scope``."""
-    async with a_savepoint(session, *models):
+    async with a_savepoint(session, *models, rows=rows):
         yield
     writes = transaction_writes(session)
     if writes is None:
@@ -245,12 +324,18 @@ def transaction(session: Session) -> Generator[Session, None, None]:
           its own write. Raise inside the block to abandon the whole
           transaction: ``ok, row = write_row(...)``, then
           ``if not ok: raise ...``
+        - If that helper's row was already in the session together with other
+          unflushed work, all of it is lost, so the block raises
+          ``TransactionError``. Flush such work before calling the helper
+        - A SQLite engine opened with the driver's ``autocommit=True`` commits
+          every statement, so the block cannot be rolled back
         - ``use_cache=True`` is ignored inside the block
         - Any exception triggers an automatic rollback before re-raising
         - The session remains usable after the context exits
         - Nested transactions are not supported; use savepoints instead
         - The session must not be in an existing transaction when entering
     """
+    writes: Any = ()
     try:
         with _managed(session) as writes:
             yield session
@@ -259,9 +344,12 @@ def transaction(session: Session) -> Generator[Session, None, None]:
         session.commit()
     except Exception as e:
         session.rollback()
+        # Something in the block may have committed part of it.
+        invalidate_written(session, *writes)
         raise TransactionError(f"Transaction failed: {e}") from e
     except BaseException:  # cancellation, KeyboardInterrupt
         session.rollback()
+        invalidate_written(session, *writes)
         raise
     else:
         invalidate_written(session, *writes)
@@ -376,6 +464,11 @@ async def a_transaction(
           its own write. Raise inside the block to abandon the whole
           transaction: ``ok, row = await a_write_row(...)``, then
           ``if not ok: raise ...``
+        - If that helper's row was already in the session together with other
+          unflushed work, all of it is lost, so the block raises
+          ``TransactionError``. Flush such work before calling the helper
+        - A SQLite engine opened with the driver's ``autocommit=True`` commits
+          every statement, so the block cannot be rolled back
         - ``use_cache=True`` is ignored inside the block
         - Any exception triggers an automatic rollback before re-raising
         - The session remains usable after the context exits
@@ -383,6 +476,7 @@ async def a_transaction(
         - The session must not be in an existing transaction when entering
         - Works seamlessly with asyncio, FastAPI, and other async frameworks
     """
+    writes: Any = ()
     try:
         with _managed(session) as writes:
             yield session
@@ -391,9 +485,12 @@ async def a_transaction(
         await session.commit()
     except Exception as e:
         await session.rollback()
+        # Something in the block may have committed part of it.
+        await a_invalidate_written(session, *writes)
         raise TransactionError(f"Transaction failed: {e}") from e
     except BaseException:  # cancellation, KeyboardInterrupt
         await session.rollback()
+        await a_invalidate_written(session, *writes)
         raise
     else:
         await a_invalidate_written(session, *writes)
