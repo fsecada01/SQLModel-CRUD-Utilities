@@ -259,7 +259,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Code quality tools: `black`, `isort`, `ruff`
 - Pre-commit hooks configuration
 
-[unreleased]: https://github.com/fsecada01/SQLModel-CRUD-Utilities/compare/v0.4.0...HEAD
+[unreleased]: https://github.com/fsecada01/SQLModel-CRUD-Utilities/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/fsecada01/SQLModel-CRUD-Utilities/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/fsecada01/SQLModel-CRUD-Utilities/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/fsecada01/SQLModel-CRUD-Utilities/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/fsecada01/SQLModel-CRUD-Utilities/compare/v0.2.0...v0.2.1
