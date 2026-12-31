@@ -609,6 +609,12 @@ Run the test suite using pytest:
 python -m pytest
 ```
 
+Or in parallel, with `pytest-xdist` from the `dev` dependency group (`uv sync --group dev`):
+
+```bash
+python -m pytest -n auto
+```
+
 This will execute all tests in the `tests/` directory and provide coverage information based on the `pytest.ini` or `pyproject.toml` configuration.
 
 ---
