@@ -418,15 +418,12 @@ TRANSACTION_WRITES = "sqlmodel_crud_utils.transaction.writes"
 class TransactionWrites(set):
     """Models written in a ``transaction()`` block.
 
-    ``lost`` holds the error of a savepoint that could not be released or
-    rolled back: the database has ended the transaction, earlier writes
-    included, so the block must not commit. ``autocommit`` says that the
-    last write went to a connection that cannot use savepoints, so it was
-    committed on its own.
+    ``lost`` holds the error after which the block must not commit: earlier
+    writes are gone, as when the database has ended the transaction, or the
+    session used a connection in autocommit mode.
     """
 
     lost: BaseException | None = None
-    autocommit: bool = False
 
 
 def transaction_writes(session: Any) -> TransactionWrites | None:

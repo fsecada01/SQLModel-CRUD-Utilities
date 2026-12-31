@@ -11,7 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 import pytest_asyncio
-from sqlalchemy import Column, String, create_engine, event
+from sqlalchemy import Column, String, create_engine, event, insert
 from sqlalchemy.ext.asyncio import (
     async_scoped_session,
     async_sessionmaker,
@@ -23,7 +23,11 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 
 import sqlmodel_crud_utils as scu
 from sqlmodel_crud_utils import a_sync, sync
-from sqlmodel_crud_utils.transactions import a_savepoint, savepoint
+from sqlmodel_crud_utils.transactions import (
+    _in_autocommit,
+    a_savepoint,
+    savepoint,
+)
 
 
 class Account(SQLModel, table=True):
@@ -411,34 +415,6 @@ async def test_cache_is_invalidated_when_a_partly_committed_block_fails(
     assert await _cached_name(env) == "new"
 
 
-@pytest.mark.skipif(
-    sys.version_info < (3, 12), reason="sqlite3 has no autocommit argument"
-)
-@pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ["sync", "async"])
-async def test_driver_autocommit_keeps_the_writes(tmp_path, mode):
-    path = tmp_path / "autocommit.sqlite"
-    args = {"connect_args": {"autocommit": True}}
-    engine = create_engine(f"sqlite:///{path}")
-    SQLModel.metadata.create_all(engine)
-    if mode == "sync":
-        used = create_engine(f"sqlite:///{path}", **args)
-        with Session(used) as session:
-            with scu.transaction(session) as tx:
-                assert scu.write_row(Account(name="a"), tx)[0]
-        used.dispose()
-    else:
-        used = create_async_engine(f"sqlite+aiosqlite:///{path}", **args)
-        async with AsyncSession(used) as session:
-            async with scu.a_transaction(session) as tx:
-                assert (await scu.a_write_row(Account(name="a"), tx))[0]
-        await used.dispose()
-
-    with Session(engine) as other:
-        assert other.exec(select(Account.name)).all() == ["a"]
-    engine.dispose()
-
-
 @pytest.mark.asyncio
 async def test_timeout_that_drops_unrelated_pending_work_ends_the_block(env):
     if env.api is sync:
@@ -521,51 +497,222 @@ async def test_scoped_session(scoped):
     assert scoped.names() == ["a"]
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("where", ["engine", "option"])
-@pytest.mark.parametrize("mode", ["sync", "async"])
-async def test_autocommit_isolation_uses_no_savepoint(
-    tmp_path, monkeypatch, mode, where
-):
-    """PostgreSQL rejects SAVEPOINT in this mode, so each write commits.
+def _no_driver_begin(dbapi_connection, _record):
+    dbapi_connection.isolation_level = None
 
-    SQLite stands in for it here, under another dialect name.
+
+AUTOCOMMIT = {
+    "level": {"isolation_level": "AUTOCOMMIT"},
+    "level-lowercase": {"isolation_level": "autocommit"},
+    "option": {"execution_options": {"isolation_level": "AUTOCOMMIT"}},
+    "option-lowercase": {
+        "execution_options": {"isolation_level": "autocommit"}
+    },
+    "driver-level": {"connect_args": {"isolation_level": None}},
+    "driver-autocommit": {"connect_args": {"autocommit": True}},
+    "listener": {},
+}
+
+
+@pytest.fixture(params=["sync", "async"])
+def mode(request):
+    return request.param
+
+
+@pytest.fixture(params=list(AUTOCOMMIT))
+def autocommit_args(request):
+    if request.param == "driver-autocommit" and sys.version_info < (3, 12):
+        pytest.skip("sqlite3 has no autocommit argument")
+    return AUTOCOMMIT[request.param]
+
+
+@pytest_asyncio.fixture
+async def database(tmp_path, mode):
+    """Opens engines on SQLite files, and reads the files independently.
+
+    Without engine arguments, a ``connect`` listener turns the driver's own
+    transactions off.
     """
-    path = tmp_path / "isolation.sqlite"
-    engine = create_engine(f"sqlite:///{path}")
-    SQLModel.metadata.create_all(engine)
-    args = {"isolation_level": "AUTOCOMMIT"} if where == "engine" else {}
-    if mode == "sync":
-        used = create_engine(f"sqlite:///{path}", **args)
-        api, core, block = sync, used, _SyncBlock
-        session = Session(
-            used.execution_options(isolation_level="AUTOCOMMIT")
-            if where == "option"
-            else used
-        )
-    else:
-        used = create_async_engine(f"sqlite+aiosqlite:///{path}", **args)
-        api, core, block = a_sync, used.sync_engine, scu.a_transaction
-        session = AsyncSession(
-            used.execution_options(isolation_level="AUTOCOMMIT")
-            if where == "option"
-            else used
-        )
-    savepoints = []
-    event.listen(core, "savepoint", lambda conn, name: savepoints.append(name))
-    async with block(session) as tx:
-        await _await(api.write_row(Account(name="warm-up"), tx))
-        savepoints.clear()
-        monkeypatch.setattr(core.dialect, "name", "postgresql")
-        assert (await _await(api.write_row(Account(name="a"), tx)))[0]
-        failed = await _await(api.write_row(Account(name="a"), tx))
-        assert failed == (False, None)
-        assert (await _await(api.write_row(Account(name="b"), tx)))[0]
-    await _await(session.close())
-    await _await(used.dispose())
+    engines = []
 
-    assert savepoints == []
-    with Session(engine) as other:
-        names = other.exec(select(Account.name)).all()
-    assert {"a", "b"} <= set(names)
-    engine.dispose()
+    def connect(name, **args):
+        path = tmp_path / f"{name}.sqlite"
+        plain = create_engine(f"sqlite:///{path}")
+        SQLModel.metadata.create_all(plain)
+        plain.dispose()
+        if mode == "sync":
+            engine = create_engine(f"sqlite:///{path}", **args)
+        else:
+            engine = create_async_engine(f"sqlite+aiosqlite:///{path}", **args)
+        engines.append(engine)
+        if not args:
+            event.listen(
+                getattr(engine, "sync_engine", engine),
+                "connect",
+                _no_driver_begin,
+            )
+        return engine
+
+    def rows(name, column=Account.name):
+        engine = create_engine(f"sqlite:///{tmp_path / name}.sqlite")
+        with Session(engine) as other:
+            found = sorted(other.exec(select(column)).all())
+        engine.dispose()
+        return found
+
+    yield SimpleNamespace(
+        connect=connect,
+        rows=rows,
+        api=sync if mode == "sync" else a_sync,
+        block=_SyncBlock if mode == "sync" else scu.a_transaction,
+        session=Session if mode == "sync" else AsyncSession,
+    )
+    for engine in engines:
+        await _await(engine.dispose())
+
+
+async def _write_with_helper(api, tx):
+    await _await(api.write_row(Account(name="a"), tx))
+
+
+async def _write_many_with_helper(api, tx):
+    await _await(api.insert_data_rows([Account(name="a")], tx))
+
+
+async def _write_with_session(api, tx):
+    tx.add(Account(name="a"))
+
+
+async def _write_with_statement(api, tx):
+    await _await(tx.exec(insert(Account).values(name="a")))
+
+
+async def _write_after_ignored_error(api, tx):
+    try:
+        await _await(tx.exec(select(Account)))
+    except RuntimeError:
+        pass
+    await _await(api.write_row(Account(name="a"), tx))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "write",
+    [
+        _write_with_helper,
+        _write_many_with_helper,
+        _write_with_session,
+        _write_with_statement,
+        _write_after_ignored_error,
+    ],
+)
+async def test_autocommit_connection_is_refused(
+    database, autocommit_args, write
+):
+    session = database.session(database.connect("used", **autocommit_args))
+    with pytest.raises(scu.TransactionError, match="autocommit") as caught:
+        async with database.block(session) as tx:
+            await write(database.api, tx)
+    assert isinstance(caught.value.__cause__, RuntimeError)
+    assert database.rows("used") == []
+
+    # Only the block is refused.
+    row = Account(name="outside")
+    assert (await _await(database.api.write_row(row, session)))[0]
+    await _await(session.close())
+    assert database.rows("used") == ["outside"]
+
+
+@pytest.mark.asyncio
+async def test_open_autocommit_connection_is_refused_on_entry(
+    database, autocommit_args
+):
+    session = database.session(database.connect("used", **autocommit_args))
+    await _await(session.exec(select(Account)))
+    entered = False
+    with pytest.raises(scu.TransactionError, match="autocommit"):
+        async with database.block(session):
+            entered = True
+    await _await(session.close())
+    assert not entered
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first", [Account, Fragile])
+async def test_one_autocommit_bind_is_refused(database, first):
+    session = database.session(
+        binds={
+            Account: database.connect("plain", connect_args={"timeout": 5}),
+            Fragile: database.connect("auto", isolation_level="AUTOCOMMIT"),
+        }
+    )
+    writes = [Account(name="a"), Fragile(code="f")]
+    if first is Fragile:
+        writes.reverse()
+    with pytest.raises(scu.TransactionError, match="autocommit"):
+        async with database.block(session) as tx:
+            for row in writes:
+                await _await(database.api.write_row(row, tx))
+    await _await(session.close())
+    assert database.rows("plain") == []
+    assert database.rows("auto", Fragile.code) == []
+
+
+@pytest.mark.asyncio
+async def test_explicit_begin_on_sqlite_is_not_refused(database):
+    """SQLAlchemy's documented recipe: a ``begin`` listener sends ``BEGIN``
+    in place of the driver."""
+    engine = database.connect("used")
+    event.listen(
+        getattr(engine, "sync_engine", engine),
+        "begin",
+        lambda conn: conn.exec_driver_sql("BEGIN"),
+    )
+    session = database.session(engine)
+    await _await(session.exec(select(Account)))
+    async with database.block(session) as tx:
+        assert (await _await(database.api.write_row(Account(name="a"), tx)))[0]
+    with pytest.raises(scu.TransactionError):
+        async with database.block(session) as tx:
+            await _await(database.api.write_row(Account(name="b"), tx))
+            raise Abort
+    await _await(session.close())
+    assert database.rows("used") == ["a"]
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+@pytest.mark.parametrize(
+    "attributes, expected",
+    [
+        ({"autocommit": True}, True),  # psycopg, asyncpg, pyodbc, oracledb
+        ({"autocommit": False}, False),
+        ({"autocommit": 1}, True),
+        # MySQL drivers: ``autocommit`` is the setter
+        ({"get_autocommit": lambda: True, "autocommit": print}, True),
+        ({"get_autocommit": lambda: False, "autocommit": print}, False),
+        ({"autocommit": print, "autocommit_state": True}, True),  # pymssql
+        ({}, False),
+    ],
+)
+def test_driver_autocommit_detection(attributes, expected, wrapped):
+    driver = SimpleNamespace(**attributes)
+    conn = SimpleNamespace(
+        dialect=SimpleNamespace(name="other"),
+        connection=SimpleNamespace(
+            dbapi_connection=SimpleNamespace() if wrapped else driver,
+            driver_connection=driver,
+        ),
+        get_execution_options=dict,
+    )
+    assert _in_autocommit(conn) is expected
+
+
+def test_unknown_driver_falls_back_to_the_configured_level():
+    conn = SimpleNamespace(
+        dialect=SimpleNamespace(name="other"),
+        connection=SimpleNamespace(
+            dbapi_connection=object(), driver_connection=object()
+        ),
+        get_execution_options=lambda: {"isolation_level": "autocommit"},
+    )
+    assert _in_autocommit(conn) is True

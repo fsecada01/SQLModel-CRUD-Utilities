@@ -13,9 +13,11 @@ from contextlib import (
 )
 from typing import Any, AsyncGenerator, Generator
 
+from sqlalchemy import event
 from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import async_scoped_session
+from sqlalchemy.orm import Session as OrmSession
 from sqlalchemy.orm import scoped_session
 from sqlmodel import Session
 from sqlmodel.ext.asyncio.session import AsyncSession
@@ -32,21 +34,22 @@ from .exceptions import TransactionError
 
 
 @contextmanager
-def _managed(session: Any) -> Generator[TransactionWrites, None, None]:
+def _managed(
+    session: Any, writes: TransactionWrites
+) -> Generator[None, None, None]:
     """Mark ``session`` as inside a ``transaction()`` block (ADR-0019).
 
-    While marked, the write helpers use savepoints instead of committing.
-    Yields the set that collects the models they write.
+    While marked, the write helpers use savepoints instead of committing, and
+    collect the models they write in ``writes``.
     """
     info = getattr(getattr(session, "sync_session", session), "info", None)
-    writes = TransactionWrites()
     if not isinstance(info, dict):  # a session double without ``info``
-        yield writes
+        yield
         return
     outer = info.get(TRANSACTION_WRITES)
     info[TRANSACTION_WRITES] = writes
     try:
-        yield writes
+        yield
     finally:
         if outer is None:
             info.pop(TRANSACTION_WRITES, None)
@@ -76,12 +79,74 @@ def _unscoped(session: Any) -> Any:
     return session
 
 
-def _is_autocommit(conn: Any) -> bool:
-    """Whether ``conn`` uses SQLAlchemy's ``AUTOCOMMIT`` isolation level."""
+def _in_autocommit(conn: Any) -> bool:
+    """Whether the database commits each statement sent through ``conn``.
+
+    Asks the driver's connection, because the mode can be set through
+    SQLAlchemy, driver arguments or a ``connect`` listener.
+    """
+    driver = conn.connection.driver_connection
+    if conn.dialect.name == "sqlite":
+        # aiosqlite keeps the sqlite3 connection in ``_conn``
+        raw = getattr(driver, "_conn", driver)
+        if getattr(raw, "autocommit", None) is True:
+            return True  # its commit() and rollback() do nothing
+        # The driver sends no BEGIN, but a ``begin`` listener may have.
+        return getattr(driver, "isolation_level", "") is None and not getattr(
+            driver, "in_transaction", True
+        )
+    for source in (conn.connection.dbapi_connection, driver):
+        getter = getattr(source, "get_autocommit", None)
+        if callable(getter):  # MySQL drivers: ``autocommit`` is the setter
+            return bool(getter())
+        for name in ("autocommit", "autocommit_state"):
+            value = getattr(source, name, None)
+            if isinstance(value, int):
+                return bool(value)
     level = conn.get_execution_options().get("isolation_level")
-    if level is None:  # set for the whole engine
-        level = getattr(conn.dialect, "_on_connect_isolation_level", None)
-    return level == "AUTOCOMMIT"
+    return str(level).upper() == "AUTOCOMMIT"
+
+
+@contextmanager
+def _refuse_autocommit(
+    session: Any, writes: TransactionWrites
+) -> Generator[None, None, None]:
+    """Raise when ``session`` uses a connection that is in autocommit mode.
+
+    Connections that are already open are checked on entry, and others when
+    the session first uses them, before it sends any statement. The block is
+    also marked as lost, so that it fails even if the error is caught.
+    """
+
+    def check(conn: Any) -> None:
+        if _in_autocommit(conn):
+            writes.lost = RuntimeError(
+                "transaction() and a_transaction() cannot roll back a "
+                f"{conn.dialect.name} connection that is in autocommit mode; "
+                "use an engine without autocommit"
+            )
+            raise writes.lost
+
+    def after_begin(_session: Any, transaction: Any, conn: Any) -> None:
+        if not transaction.nested:
+            check(conn)
+
+    session = _unscoped(session)
+    session = getattr(session, "sync_session", session)
+    if not isinstance(session, OrmSession):  # a session double
+        yield
+        return
+    current = session.get_transaction()
+    if current is not None:
+        # SQLAlchemy has no public list of a session's open connections.
+        for conn in {entry[0] for entry in current._connections.values()}:
+            if not (conn.closed or conn.invalidated):
+                check(conn)
+    event.listen(session, "after_begin", after_begin)
+    try:
+        yield
+    finally:
+        event.remove(session, "after_begin", after_begin)
 
 
 def _unflushed_work(session: Session, rows: tuple) -> tuple[bool, bool]:
@@ -125,27 +190,20 @@ def _hold_flush(session: Session) -> Generator[None, None, None]:
 
 def _prepare_savepoint(
     session: Session, models: tuple, rows: tuple
-) -> tuple[bool, bool] | None:
+) -> tuple[bool, bool]:
     """Flush earlier work and make sure a database transaction is open.
 
     The flush is skipped when it would write ``rows``: outside the savepoint
     their failure would undo the whole transaction. Returns whether it was
     skipped, and whether that left other work to be flushed with ``rows``.
 
-    Returns ``None``, having done nothing, when a connection has no
-    transaction to put a savepoint in: ``AUTOCOMMIT`` isolation on any
-    database but SQLite, where ``BEGIN`` below opens one.
-
     Python's ``sqlite3`` driver does not open a transaction for
     ``SAVEPOINT``. Without one, ``RELEASE`` of the first savepoint commits,
-    so ``BEGIN`` is sent explicitly when needed. Not with the driver's
-    ``autocommit=True``: its ``commit()`` would never end that transaction.
+    so ``BEGIN`` is sent explicitly when needed.
     """
     conns = [
         session.connection(bind_arguments={"mapper": model}) for model in models
     ]
-    if any(c.dialect.name != "sqlite" and _is_autocommit(c) for c in conns):
-        return None
     mine, others = _unflushed_work(session, rows)
     if not mine:
         session.flush()
@@ -153,10 +211,6 @@ def _prepare_savepoint(
         if conn.dialect.name != "sqlite":
             continue
         driver = conn.connection.driver_connection
-        # aiosqlite keeps the sqlite3 connection in ``_conn``
-        raw = getattr(driver, "_conn", driver)
-        if getattr(raw, "autocommit", None) is True:
-            continue
         if not getattr(driver, "in_transaction", True):
             conn.exec_driver_sql("BEGIN")
     return mine, mine and others
@@ -188,13 +242,9 @@ def savepoint(
     if writes is None:
         yield
         return
+    _raise_if_lost(writes)
     session = _unscoped(session)
-    prepared = _prepare_savepoint(session, models, tuple(rows))
-    writes.autocommit = prepared is None
-    if prepared is None:
-        yield
-        return
-    held, mixed = prepared
+    held, mixed = _prepare_savepoint(session, models, tuple(rows))
     # A savepoint rollback clears the flush record, so keep it here first.
     writes.update(written_models(session))
     try:
@@ -224,7 +274,7 @@ def write_scope(
     with savepoint(session, *models, rows=rows):
         yield
     writes = transaction_writes(session)
-    if writes is None or writes.autocommit:
+    if writes is None:
         session.commit()
         invalidate_written(session, *models)
     else:
@@ -239,7 +289,7 @@ def undo_write(session: Session) -> None:
     the block cannot commit without its earlier writes.
     """
     writes = transaction_writes(session)
-    if writes is None or writes.autocommit:
+    if writes is None:
         session.rollback()
     elif writes.lost or not session.is_active:
         raise
@@ -254,13 +304,11 @@ async def a_savepoint(
     if writes is None:
         yield
         return
+    _raise_if_lost(writes)
     session = _unscoped(session)
-    prepared = await session.run_sync(_prepare_savepoint, models, tuple(rows))
-    writes.autocommit = prepared is None
-    if prepared is None:
-        yield
-        return
-    held, mixed = prepared
+    held, mixed = await session.run_sync(
+        _prepare_savepoint, models, tuple(rows)
+    )
     writes.update(written_models(session))
     try:
         async with AsyncExitStack() as stack:
@@ -285,7 +333,7 @@ async def a_write_scope(
     async with a_savepoint(session, *models, rows=rows):
         yield
     writes = transaction_writes(session)
-    if writes is None or writes.autocommit:
+    if writes is None:
         await session.commit()
         await a_invalidate_written(session, *models)
     else:
@@ -295,7 +343,7 @@ async def a_write_scope(
 async def a_undo_write(session: AsyncSession) -> None:
     """Async form of ``undo_write``."""
     writes = transaction_writes(session)
-    if writes is None or writes.autocommit:
+    if writes is None:
         await session.rollback()
     elif writes.lost or not session.is_active:
         raise
@@ -380,21 +428,23 @@ def transaction(session: Session) -> Generator[Session, None, None]:
         - If that helper's row was already in the session together with other
           unflushed work, all of it is lost, so the block raises
           ``TransactionError``. Flush such work before calling the helper
-        - With ``isolation_level="AUTOCOMMIT"`` (SQLite excepted), or a SQLite
-          engine opened with the driver's ``autocommit=True``, every write is
-          committed on its own, so the block cannot be rolled back
+        - Connections in autocommit mode are refused, however the mode was
+          set, because their writes cannot be rolled back. The block raises
+          ``TransactionError`` on entry if one is already open, else when the
+          session first uses it
         - ``use_cache=True`` is ignored inside the block
         - Any exception triggers an automatic rollback before re-raising
         - The session remains usable after the context exits
         - Nested transactions are not supported; use savepoints instead
         - The session must not be in an existing transaction when entering
     """
-    writes: Any = ()
+    writes = TransactionWrites()
     try:
-        with _managed(session) as writes:
-            yield session
-        _raise_if_lost(writes)
-        session.commit()
+        with _refuse_autocommit(session, writes):
+            with _managed(session, writes):
+                yield session
+            _raise_if_lost(writes)
+            session.commit()
     except Exception as e:
         session.rollback()
         # Something in the block may have committed part of it.
@@ -520,9 +570,10 @@ async def a_transaction(
         - If that helper's row was already in the session together with other
           unflushed work, all of it is lost, so the block raises
           ``TransactionError``. Flush such work before calling the helper
-        - With ``isolation_level="AUTOCOMMIT"`` (SQLite excepted), or a SQLite
-          engine opened with the driver's ``autocommit=True``, every write is
-          committed on its own, so the block cannot be rolled back
+        - Connections in autocommit mode are refused, however the mode was
+          set, because their writes cannot be rolled back. The block raises
+          ``TransactionError`` on entry if one is already open, else when the
+          session first uses it
         - ``use_cache=True`` is ignored inside the block
         - Any exception triggers an automatic rollback before re-raising
         - The session remains usable after the context exits
@@ -530,12 +581,13 @@ async def a_transaction(
         - The session must not be in an existing transaction when entering
         - Works seamlessly with asyncio, FastAPI, and other async frameworks
     """
-    writes: Any = ()
+    writes = TransactionWrites()
     try:
-        with _managed(session) as writes:
-            yield session
-        _raise_if_lost(writes)
-        await session.commit()
+        with _refuse_autocommit(session, writes):
+            with _managed(session, writes):
+                yield session
+            _raise_if_lost(writes)
+            await session.commit()
     except Exception as e:
         await session.rollback()
         # Something in the block may have committed part of it.

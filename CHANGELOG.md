@@ -18,6 +18,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Inside `transaction()` / `a_transaction()` the write helpers no longer commit
   (see Fixed), so their rows are not visible to other connections, and locks
   are held, until the block ends. `use_cache=True` is ignored inside the block.
+- **`transaction()` / `a_transaction()` raise `TransactionError` for a
+  connection in autocommit mode**, whether set with
+  `isolation_level="AUTOCOMMIT"`, driver arguments or a listener, and also when
+  only one of the session's engines uses it. Such a block could never be rolled
+  back. Use an engine without autocommit for it, or call the helpers outside
+  the block, where nothing changes. On SQLite, a connection for which a `begin`
+  listener sends `BEGIN` is accepted.
 
 ### Fixed
 - `transaction()` / `a_transaction()` are atomic when the library's own write
@@ -26,9 +33,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   savepoint inside the block and are committed together at the end. A failed
   helper still returns its failure value and undoes only its own write
   (ADR-0019); if other unflushed work is lost with it, the block raises
-  `TransactionError`. Outside the block nothing changes. Engines in
-  autocommit mode (`isolation_level="AUTOCOMMIT"` except on SQLite, or the
-  SQLite driver's `autocommit=True`) still commit every write.
+  `TransactionError`. Outside the block nothing changes.
 - `transaction()` / `a_transaction()` also roll back on cancellation and
   `KeyboardInterrupt`, which are re-raised unwrapped.
 - `insert_data_rows` / `a_insert_data_rows` return the status `False` when every

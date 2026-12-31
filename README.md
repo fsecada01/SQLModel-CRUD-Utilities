@@ -459,6 +459,11 @@ async with AsyncSession(async_engine) as session:
   The exception: if its row was already in the session together with other
   unflushed work, that work is lost too, so the block raises `TransactionError`.
 - `use_cache=True` is ignored, because the block must see its own writes.
+- A connection in autocommit mode is refused with `TransactionError`, however the
+  mode was set (`isolation_level="AUTOCOMMIT"`, a driver argument, a listener),
+  because its writes cannot be rolled back. The error comes on entry if the
+  connection is already open, else when the session first uses it. Outside the
+  block the helpers work with such engines as before.
 
 #### Using AuditMixin
 

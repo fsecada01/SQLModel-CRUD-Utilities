@@ -13,8 +13,8 @@ Helpers also report failure by returning a value, after calling `session.rollbac
 - A failed helper rolls back its savepoint and returns its usual failure value. The block goes on; the caller raises to abandon it.
 - If the failure cost the whole transaction (the session is inactive, or the savepoint could not be released or rolled back), the block raises `TransactionError` instead of committing what is left.
 - Earlier unflushed work is flushed before the savepoint. When the helper's own row is already in the session (modified, added, or linked to a parent), that flush is held back until the savepoint is open, so the row's failure stays inside it. If other unflushed work is then lost with the row, the block raises `TransactionError`.
-- On SQLite, `BEGIN` is sent before the first savepoint when the driver has no open transaction. Python's `sqlite3` driver does not do it for `SAVEPOINT`, and releasing an outermost savepoint commits. With the driver's `autocommit=True` it is not sent, because `commit()` does nothing in that mode; each helper then commits on its own and the block is not atomic.
-- With SQLAlchemy's `AUTOCOMMIT` isolation level, databases other than SQLite have no transaction to hold a savepoint, and PostgreSQL rejects `SAVEPOINT`. Helpers then commit and roll back as they do outside a block, which is also not atomic.
+- On SQLite, `BEGIN` is sent before the first savepoint when the driver has no open transaction. Python's `sqlite3` driver does not do it for `SAVEPOINT`, and releasing an outermost savepoint commits.
+- A connection in autocommit mode is refused: its writes cannot be rolled back, and PostgreSQL rejects `SAVEPOINT` there. The driver's connection is asked, not the configuration, because the mode can also come from driver arguments or a listener. Open connections are checked on entry and others on first use (`after_begin`), before any statement, so every bind of a session is covered. The error also marks the block as failed, so catching it does not let the block commit. On SQLite, a connection on which a `begin` listener has sent `BEGIN` is accepted.
 - The cache is bypassed inside the block and the written models are invalidated when it ends, committed or not.
 
 ## Consequences
@@ -24,5 +24,6 @@ Helpers also report failure by returning a value, after calling `session.rollbac
 - `transaction()` inside `transaction()` is still unsupported: the inner block commits.
 
 ## Alternatives considered
+- Support autocommit connections by committing each helper's write inside the block: the block is then not atomic, and in a session with several binds the commit or rollback also reaches the transactional ones.
 - Flush without a savepoint: a failed flush rolls back the whole transaction, so a returned failure would drop earlier writes.
 - Raise from the helpers inside a block, or fail the block after any failed helper: safer by default, but it turns returned failures into exceptions for existing callers.
