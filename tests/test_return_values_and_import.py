@@ -115,7 +115,8 @@ UPSERT = (
 def test_dialect_is_required_only_by_upsert(tmp_path):
     proc = _run(
         tmp_path,
-        UPSERT + "utils.find_dotenv = lambda: ''\nsync.upsert(M)\n",
+        UPSERT
+        + "utils.find_dotenv = lambda usecwd=False: ''\nsync.upsert(M)\n",
     )
     assert proc.returncode != 0
     assert "ValueError: The SQL_DIALECT environment variable" in proc.stderr
@@ -127,11 +128,75 @@ def test_dialect_from_dotenv_file_is_not_exported(tmp_path):
     proc = _run(
         tmp_path,
         UPSERT + "import os\n"
-        f"utils.find_dotenv = lambda: {str(settings)!r}\n"
+        f"utils.find_dotenv = lambda usecwd=False: {str(settings)!r}\n"
         "assert 'sqlite' in type(sync.upsert(M)).__module__\n"
         "assert not {'SQL_DIALECT', 'OTHER_SETTING'} & set(os.environ)\n",
     )
     assert proc.returncode == 0, proc.stderr
+
+
+def test_dialect_dotenv_lookup_uses_cwd(tmp_path):
+    (tmp_path / ".env").write_text("SQL_DIALECT=sqlite\n", encoding="utf-8")
+    proc = _run(
+        tmp_path,
+        UPSERT + "import os\n"
+        "assert 'sqlite' in type(sync.upsert(M)).__module__\n"
+        "assert 'SQL_DIALECT' not in os.environ\n",
+    )
+    assert proc.returncode == 0, proc.stderr
+
+
+def test_dialect_dotenv_lookup_is_cached(tmp_path):
+    (tmp_path / ".env").write_text("SQL_DIALECT=sqlite\n", encoding="utf-8")
+    proc = _run(
+        tmp_path,
+        UPSERT + "import os\n"
+        "calls = []\n"
+        "orig_find = utils.find_dotenv\n"
+        "def counting_find(*args, **kwargs):\n"
+        "    calls.append((args, kwargs))\n"
+        "    return orig_find(*args, **kwargs)\n"
+        "utils.find_dotenv = counting_find\n"
+        "assert 'sqlite' in type(sync.upsert(M)).__module__\n"
+        "assert 'sqlite' in type(sync.upsert(M)).__module__\n"
+        "assert calls == [((), {'usecwd': True})], calls\n"
+        "os.environ['SQL_DIALECT'] = 'postgresql'\n"
+        "assert 'postgresql' in type(sync.upsert(M)).__module__\n"
+        "assert len(calls) == 1\n",
+    )
+    assert proc.returncode == 0, proc.stderr
+
+
+def test_dialect_dotenv_miss_is_cached(tmp_path):
+    proc = _run(
+        tmp_path,
+        UPSERT + "calls = []\n"
+        "def counting_find(*args, **kwargs):\n"
+        "    calls.append((args, kwargs))\n"
+        "    return ''\n"
+        "utils.find_dotenv = counting_find\n"
+        "for _ in range(2):\n"
+        "    try:\n"
+        "        sync.upsert(M)\n"
+        "    except ValueError:\n"
+        "        pass\n"
+        "    else:\n"
+        "        raise AssertionError('expected ValueError')\n"
+        "assert calls == [((), {'usecwd': True})], calls\n",
+    )
+    assert proc.returncode == 0, proc.stderr
+
+
+def test_a_transaction_fastapi_example_keeps_attrs_and_checks_audit_log():
+    doc = scu.a_transaction.__doc__ or ""
+    normalized = " ".join(
+        ln.lstrip().removeprefix(">>>").removeprefix("...").strip()
+        for ln in doc.splitlines()
+    )
+    assert "AsyncSession( engine, expire_on_commit=False )" in normalized
+    assert "ok, _ = await a_write_row( AuditLog(" in normalized
+    after_audit = normalized.split("AuditLog(", 1)[1]
+    assert "if not ok:" in after_audit.split("return user", 1)[0]
 
 
 def test_dialect_set_only_during_import_is_kept(tmp_path):

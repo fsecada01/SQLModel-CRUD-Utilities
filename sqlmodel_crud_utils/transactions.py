@@ -543,7 +543,9 @@ async def a_transaction(
         >>> app = FastAPI()
         >>>
         >>> async def get_session():
-        ...     async with AsyncSession(engine) as session:
+        ...     async with AsyncSession(
+        ...         engine, expire_on_commit=False
+        ...     ) as session:
         ...         yield session
         >>>
         >>> @app.post("/users")
@@ -555,7 +557,11 @@ async def a_transaction(
         ...         ok, user = await a_write_row(User(**user_data), tx)
         ...         if not ok:
         ...             raise ValueError("user not written")
-        ...         await a_write_row(AuditLog(action="user_created"), tx)
+        ...         ok, _ = await a_write_row(
+        ...             AuditLog(action="user_created"), tx
+        ...         )
+        ...         if not ok:
+        ...             raise ValueError("audit log not written")
         ...     return user
 
     Notes:
