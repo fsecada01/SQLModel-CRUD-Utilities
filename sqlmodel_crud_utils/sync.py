@@ -8,6 +8,7 @@ from sqlalchemy.orm import lazyload, selectinload
 from sqlmodel import Session, SQLModel, delete, select, update
 from sqlmodel.sql.expression import SelectOfScalar
 
+from sqlmodel_crud_utils.assignment import assign
 from sqlmodel_crud_utils.cache import (
     active_backend,
     dump_row,
@@ -102,7 +103,7 @@ def get_one_or_create(
     else:
         kwargs.update(create_method_kwargs or {})
         created = model()
-        [setattr(created, k, v) for k, v in kwargs.items()]
+        assign(created, kwargs, session_inst)
         with write_scope(session_inst, model):
             session_inst.add(created)
         return created, False
@@ -794,7 +795,8 @@ def update_row(
     Update fields of one row, found by primary key.
 
     A database error is logged and returned, never raised, so check the first
-    value.
+    value. A value that cannot be assigned raises, and then none of ``data`` is
+    left on the row; other pending changes are kept.
 
     :param id_str: Primary key value to look up.
     :param data: Mapping of attribute name to new value.
@@ -814,7 +816,7 @@ def update_row(
         assigned = False
         try:
             with write_scope(session_inst, model):
-                [setattr(row, k, v) for k, v in data.items()]
+                assign(row, data, session_inst)
                 assigned = True
                 session_inst.add(row)
             success = True

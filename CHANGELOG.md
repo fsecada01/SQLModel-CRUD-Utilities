@@ -34,6 +34,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   helper still returns its failure value and undoes only its own write
   (ADR-0019); if other unflushed work is lost with it, the block raises
   `TransactionError`. Outside the block nothing changes.
+- `update_row` and `get_one_or_create` (sync and async) leave nothing behind
+  when a value cannot be assigned. The error was raised, but the values set
+  before it stayed on the session, so a later commit or write could save part
+  of the change, or move a related object to another parent. Only what the
+  call changed is undone; the caller's other pending changes are kept.
 - `transaction()` / `a_transaction()` also roll back on cancellation and
   `KeyboardInterrupt`, which are re-raised unwrapped.
 - `insert_data_rows` / `a_insert_data_rows` return the status `False` when every

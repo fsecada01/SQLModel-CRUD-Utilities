@@ -206,6 +206,7 @@ product.restore()                  # Restore it
     ├── sync.py              # Synchronous CRUD functions
     ├── utils.py             # Shared utilities
     ├── exceptions.py        # Custom exception hierarchy
+    ├── assignment.py        # All-or-nothing attribute assignment
     ├── transactions.py      # Transaction context managers
     ├── mixins.py            # Audit and soft-delete mixins
     ├── tracking.py          # Opt-in change tracking

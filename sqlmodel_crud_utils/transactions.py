@@ -68,7 +68,7 @@ def _raise_if_lost(writes: TransactionWrites) -> None:
         ) from writes.lost
 
 
-def _unscoped(session: Any) -> Any:
+def unscoped(session: Any) -> Any:
     """Return the session behind a scoped session proxy.
 
     The proxies lack ``run_sync``, and replacing ``flush`` on one does not
@@ -131,7 +131,7 @@ def _refuse_autocommit(
         if not transaction.nested:
             check(conn)
 
-    session = _unscoped(session)
+    session = unscoped(session)
     session = getattr(session, "sync_session", session)
     if not isinstance(session, OrmSession):  # a session double
         yield
@@ -243,7 +243,7 @@ def savepoint(
         yield
         return
     _raise_if_lost(writes)
-    session = _unscoped(session)
+    session = unscoped(session)
     held, mixed = _prepare_savepoint(session, models, tuple(rows))
     # A savepoint rollback clears the flush record, so keep it here first.
     writes.update(written_models(session))
@@ -305,7 +305,7 @@ async def a_savepoint(
         yield
         return
     _raise_if_lost(writes)
-    session = _unscoped(session)
+    session = unscoped(session)
     held, mixed = await session.run_sync(
         _prepare_savepoint, models, tuple(rows)
     )
