@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-31
+
+Documentation-only release; no code changes. Republished so the package can be
+uploaded again, because PyPI does not accept a second upload of 0.5.0.
+
+### Fixed
+- README: the "What's New in v0.5.0" section listed only three changes that can
+  affect existing code; it now lists all five, adding the `insert_data_rows` /
+  `a_insert_data_rows` status change and the `a_get_rows_within_id_list` return
+  change that the 0.5.0 entries above flag.
+- CHANGELOG: added the missing `0.5.0` compare link reference.
+
+## [0.5.0] - 2026-12-31
+
 ### Changed
 - Importing the package no longer loads `.env` into `os.environ` and no longer
   needs `SQL_DIALECT`. Only `bulk_upsert_mappings` / `a_bulk_upsert_mappings`
@@ -257,7 +271,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Code quality tools: `black`, `isort`, `ruff`
 - Pre-commit hooks configuration
 
-[unreleased]: https://github.com/fsecada01/SQLModel-CRUD-Utilities/compare/v0.4.0...HEAD
+[unreleased]: https://github.com/fsecada01/SQLModel-CRUD-Utilities/compare/v0.5.1...HEAD
+[0.5.1]: https://github.com/fsecada01/SQLModel-CRUD-Utilities/compare/v0.5.0...v0.5.1
+[0.5.0]: https://github.com/fsecada01/SQLModel-CRUD-Utilities/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/fsecada01/SQLModel-CRUD-Utilities/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/fsecada01/SQLModel-CRUD-Utilities/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/fsecada01/SQLModel-CRUD-Utilities/compare/v0.2.0...v0.2.1
