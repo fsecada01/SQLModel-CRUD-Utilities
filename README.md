@@ -50,7 +50,7 @@ streamline and expedite common database operations when using SQLModel, offering
 
 ##  What's New in v0.5.0
 
-Fixes to transactions, write helpers and import side effects. **Three changes can
+Fixes to transactions, write helpers and import side effects. **Five changes can
 affect existing code:**
 
 - Importing the package no longer loads `.env`. Call `load_dotenv()` yourself if
@@ -59,6 +59,12 @@ affect existing code:**
   the block commits everything together at the end.
 - `transaction()` / `a_transaction()` raise `TransactionError` on an autocommit
   connection.
+- `insert_data_rows` / `a_insert_data_rows` return the status `False` when every
+  row fails; it was `(False,)`, which is truthy. Code that compares with
+  `(False,)` must change; `if status:` and `status is True` are correct.
+- `a_get_rows_within_id_list` returns the success flag `False` when no row
+  matches or the list is empty; it was always `True`. The sync version already
+  behaved this way.
 
 See the [CHANGELOG](CHANGELOG.md) for the full list.
 
