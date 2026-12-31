@@ -24,6 +24,7 @@ streamline and expedite common database operations when using SQLModel, offering
 ##  Table of Contents
 
 - [Overview](#-overview)
+- [What's New in v0.5.0](#-whats-new-in-v050)
 - [What's New in v0.4.0](#-whats-new-in-v040)
 - [What's New in v0.2.0](#-whats-new-in-v020)
 - [Features](#-features)
@@ -44,6 +45,22 @@ streamline and expedite common database operations when using SQLModel, offering
 
 ##  Overview
 `sqlmodel-crud-utils` provides a convenient layer on top of SQLModel and SQLAlchemy to simplify common database interactions. It offers both synchronous and asynchronous functions for creating, reading, updating, and deleting data, along with helpers for bulk operations, filtering, pagination, and relationship loading. The goal is to reduce boilerplate code in projects using SQLModel.
+
+---
+
+##  What's New in v0.5.0
+
+Fixes to transactions, write helpers and import side effects. **Three changes can
+affect existing code:**
+
+- Importing the package no longer loads `.env`. Call `load_dotenv()` yourself if
+  your application relied on that.
+- Inside `transaction()` / `a_transaction()` the write helpers no longer commit:
+  the block commits everything together at the end.
+- `transaction()` / `a_transaction()` raise `TransactionError` on an autocommit
+  connection.
+
+See the [CHANGELOG](CHANGELOG.md) for the full list.
 
 ---
 

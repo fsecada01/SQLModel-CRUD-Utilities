@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-31
+
 ### Changed
 - Importing the package no longer loads `.env` into `os.environ` and no longer
   needs `SQL_DIALECT`. Only `bulk_upsert_mappings` / `a_bulk_upsert_mappings`
