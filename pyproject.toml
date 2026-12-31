@@ -73,6 +73,7 @@ classifiers = [
 dependencies = [
     "python-dateutil>=2.9.0.post0",
     "python-dotenv>=1.1.0",
+    "sqlalchemy[asyncio]>=2.0.14",
     "sqlmodel>=0.0.24",
 ]
 
@@ -99,6 +100,7 @@ dev = [
     "pytest-cov>=6.1.1",
     "pytest-html>=4.1.1",
     "pytest-json-report>=1.5.0",
+    "pytest-xdist>=3.6.1",
     "ruff>=0.11.10",
 ]
 

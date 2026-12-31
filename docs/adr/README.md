@@ -31,7 +31,7 @@ Options rejected and why. Omit the section if there are none.
 |---|---|---|
 | [0001](0001-export-public-api-from-package-root.md) | Export the public API from the package root | accepted |
 | [0002](0002-use-custom-exception-hierarchy.md) | Use a custom exception hierarchy | accepted |
-| [0003](0003-provide-transaction-context-managers.md) | Provide transaction context managers | accepted |
+| [0003](0003-provide-transaction-context-managers.md) | Provide transaction context managers | accepted (amended by 0019: write helpers use savepoints inside a block) |
 | [0004](0004-provide-audit-trail-mixins.md) | Provide audit trail mixins | accepted (amended by 0017: bulk writes refresh `updated_at`) |
 | [0005](0005-support-soft-delete-via-mixin.md) | Support soft delete via a mixin | accepted (amended by 0017: opt-in bulk soft delete) |
 | [0006](0006-add-lifecycle-hooks.md) | Add lifecycle hooks | proposed |
@@ -40,13 +40,14 @@ Options rejected and why. Omit the section if there are none.
 | [0009](0009-make-loguru-optional-and-use-uv.md) | Make loguru optional and replace requirements files with uv | accepted |
 | [0010](0010-add-fluent-query-builder.md) | Add an opt-in fluent query builder | accepted (amended in #37: loader methods and suffix filters; amended by 0015: cache integration) |
 | [0011](0011-add-opt-in-change-tracking.md) | Add opt-in change tracking in a separate history table | accepted (amended by 0016: bulk_upsert_mappings update_columns; amended by 0017: bulk soft delete is not tracked) |
-| [0012](0012-add-opt-in-read-caching.md) | Add opt-in read caching with a pluggable backend | accepted (amended by 0015: query builder integration; amended by 0016: bulk_upsert_mappings update_columns; amended by 0017: soft delete invalidates) |
+| [0012](0012-add-opt-in-read-caching.md) | Add opt-in read caching with a pluggable backend | accepted (amended by 0015: query builder integration; amended by 0016: bulk_upsert_mappings update_columns; amended by 0017: soft delete invalidates; amended by 0019: bypassed inside transaction()) |
 | [0013](0013-do-not-build-migration-utilities.md) | Do not build migration utilities | accepted |
 | [0014](0014-do-not-build-graphql-support.md) | Do not build GraphQL support | accepted |
 | [0015](0015-let-query-builder-use-the-cache.md) | Let the query builder use the read cache | accepted (amends 0010 and 0012) |
 | [0016](0016-let-bulk-upsert-restrict-updated-columns.md) | Let bulk_upsert_mappings restrict the columns updated on conflict | accepted (amends 0011 and 0012) |
 | [0017](0017-give-bulk-deletes-an-opt-in-soft-delete-mode.md) | Give bulk deletes an opt-in soft-delete mode and correct the mixin docs | accepted (amends 0004, 0005, 0011 and 0012) |
 | [0018](0018-bind-mixin-timestamps-as-naive-utc-and-validate-upsert-payloads.md) | Bind mixin timestamps as naive UTC and validate upsert payloads | accepted (amends 0004, 0005, 0012 and 0016) |
+| [0019](0019-run-write-helpers-in-savepoints-inside-transaction.md) | Run write helpers in savepoints inside transaction() | accepted (amends 0003 and 0012) |
 
 ## Provenance
 

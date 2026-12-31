@@ -26,7 +26,11 @@ SyncSessionType = SQLModelSession
 AsyncSessionType = SQLModelAsyncSession
 
 
-DATABASE_URL_BASE = "./test_db.sqlite"
+# Each pytest-xdist worker ("gw0", "gw1", ...) gets its own file. The variable
+# is unset in a serial run, which uses test_db.sqlite.
+_worker = os.environ.get("PYTEST_XDIST_WORKER")
+_suffix = f"_{_worker}" if _worker else ""
+DATABASE_URL_BASE = f"./test_db{_suffix}.sqlite"
 SYNC_DATABASE_URL = f"sqlite:///{DATABASE_URL_BASE}"
 ASYNC_DATABASE_URL = f"sqlite+aiosqlite:///{DATABASE_URL_BASE}"
 

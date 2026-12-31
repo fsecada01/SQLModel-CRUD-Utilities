@@ -7,6 +7,58 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- Importing the package no longer loads `.env` into `os.environ` and no longer
+  needs `SQL_DIALECT`. Only `bulk_upsert_mappings` / `a_bulk_upsert_mappings`
+  use the dialect. They take it from the environment as it was at import, else
+  as it is at the call, else from the `SQL_DIALECT` key of the nearest `.env`
+  file, and raise the same `ValueError` if none is set. **An application that
+  relied on this import to load its own `.env` must now call `load_dotenv()`
+  itself.**
+- Inside `transaction()` / `a_transaction()` the write helpers no longer commit
+  (see Fixed), so their rows are not visible to other connections, and locks
+  are held, until the block ends. `use_cache=True` is ignored inside the block.
+- **`transaction()` / `a_transaction()` raise `TransactionError` for a
+  connection in autocommit mode**, whether set with
+  `isolation_level="AUTOCOMMIT"`, driver arguments or a listener, and also when
+  only one of the session's engines uses it. Such a block could never be rolled
+  back. Use an engine without autocommit for it, or call the helpers outside
+  the block, where nothing changes. On SQLite, a connection for which a `begin`
+  listener sends `BEGIN` is accepted.
+
+### Fixed
+- `transaction()` / `a_transaction()` are atomic when the library's own write
+  helpers are used inside them. Each helper used to commit, so an exception
+  later in the block left earlier rows in the database. Helpers now run in a
+  savepoint inside the block and are committed together at the end. A failed
+  helper still returns its failure value and undoes only its own write
+  (ADR-0019); if other unflushed work is lost with it, the block raises
+  `TransactionError`. Outside the block nothing changes.
+- `update_row` and `get_one_or_create` (sync and async) leave nothing behind
+  when a value cannot be assigned. The error was raised, but the values set
+  before it stayed on the session, so a later commit or write could save part
+  of the change, or move a related object to another parent. Only what the
+  call changed is undone; the caller's other pending changes are kept.
+- `transaction()` / `a_transaction()` also roll back on cancellation and
+  `KeyboardInterrupt`, which are re-raised unwrapped.
+- `insert_data_rows` / `a_insert_data_rows` return the status `False` when every
+  row fails. It was `(False,)`, which is truthy. Code that compares with
+  `(False,)` must change; `if status:` and `status is True` are correct.
+- `insert_data_rows` / `a_insert_data_rows` given a generator no longer lose the
+  rows when the bulk insert fails, and return a list rather than the exhausted
+  generator.
+- `a_get_rows_within_id_list` returns the success flag `False` when no row
+  matches or the list is empty, like the sync version. It was always `True`.
+  The rows are still a `ScalarResult`.
+- `sqlalchemy[asyncio]` is now a declared dependency. The package imports
+  SQLAlchemy's asyncio extension at import time, which needs `greenlet`;
+  SQLAlchemy 2.1 no longer installs it by default, so a clean install raised
+  `ImportError` on `import sqlmodel_crud_utils`.
+- README and docstring examples: `update_row` takes `(id, data, session,
+  model)`, and `write_row` returns `(ok, row)`. The docstrings now say that
+  `write_row`, `update_row` and `insert_data_rows` return database errors
+  instead of raising them.
+
 ## [0.4.0] - 2026-10-11
 
 ### Fixed

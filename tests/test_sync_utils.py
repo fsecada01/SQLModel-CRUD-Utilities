@@ -291,7 +291,7 @@ def test_sync_insert_data_rows_failure_all_fallback_fail(
         success, result = sync_insert_data_rows(data_rows, mock_sync_session)
 
     # Assert
-    assert success == (False,)
+    assert success is False
     assert len(result["success"]) == 0
     assert len(result["failed"]) == 2
     assert result["failed"] == data_rows

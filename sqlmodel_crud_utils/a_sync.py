@@ -1,17 +1,17 @@
 """ """
 
-from typing import Sequence
+from typing import Collection, Sequence
 
 from dateutil.parser import parse as date_parse
-from dotenv import load_dotenv
+from sqlalchemy import select as sa_select
 from sqlalchemy.exc import MultipleResultsFound
 from sqlalchemy.orm import lazyload, selectinload
 from sqlmodel import SQLModel, delete, select, update
 from sqlmodel.ext.asyncio.session import AsyncSession
 from sqlmodel.sql.expression import SelectOfScalar
 
+from sqlmodel_crud_utils.assignment import assign
 from sqlmodel_crud_utils.cache import (
-    a_invalidate_written,
     a_lookup,
     a_store,
     active_backend,
@@ -24,25 +24,25 @@ from sqlmodel_crud_utils.cache import (
     query_slot,
 )
 from sqlmodel_crud_utils.tracking import history_select
+from sqlmodel_crud_utils.transactions import (
+    a_savepoint,
+    a_undo_write,
+    a_write_scope,
+)
 from sqlmodel_crud_utils.utils import (
     QueryBuilderBase,
     chunked,
-    get_sql_dialect_import,
-    get_val,
     is_date,
     logger,
     soft_delete_statement,
     soft_delete_timestamp,
+    upsert,
     validate_primary_key_field,
     validate_soft_delete_args,
     validate_update_columns,
     validate_upsert_payload,
     validate_upsert_update_columns,
 )
-
-load_dotenv()  # take environment variables from .env.
-
-upsert = get_sql_dialect_import(dialect=get_val("SQL_DIALECT"))
 
 
 async def get_result_from_query(query: SelectOfScalar, session: AsyncSession):
@@ -109,10 +109,9 @@ async def get_one_or_create(
     else:
         kwargs.update(create_method_kwargs or {})
         created = model()
-        [setattr(created, k, v) for k, v in kwargs.items()]
-        session_inst.add(created)
-        await session_inst.commit()
-        await a_invalidate_written(session_inst, model)
+        assign(created, kwargs, session_inst)
+        async with a_write_scope(session_inst, model):
+            session_inst.add(created)
         return created, False
 
 
@@ -121,18 +120,20 @@ async def write_row(data_row: SQLModel, session_inst: AsyncSession):
     Writes a new instance of an SQLModel ORM model to the database, with an
     exception catch that rolls back the session in the event of failure.
 
+    A database error is logged and returned as ``(False, None)``, never
+    raised, so check the first value before using the row.
+
     :param data_row: SQLModel
     :param session_inst: AsyncSession
-    :return: Tuple[bool, ScalarResult]
+    :return: ``(True, data_row)`` or ``(False, None)``.
     """
     try:
-        session_inst.add(data_row)
-        await session_inst.commit()
-        await a_invalidate_written(session_inst, type(data_row))
+        async with a_write_scope(session_inst, type(data_row), rows=[data_row]):
+            session_inst.add(data_row)
 
         return True, data_row
     except Exception as e:
-        await session_inst.rollback()
+        await a_undo_write(session_inst)
         logger.error(
             f"Writing data row to table failed. See error message: "
             f"{type(e), e, e.args}"
@@ -143,15 +144,23 @@ async def write_row(data_row: SQLModel, session_inst: AsyncSession):
 
 async def insert_data_rows(data_rows, session_inst: AsyncSession):
     """
+    Insert rows in one commit, falling back to one write per row if that fails.
 
-    :param data_rows:
-    :param session_inst:
-    :return:
+    Database errors are logged, not raised.
+
+    :param data_rows: Model instances to insert.
+    :param session_inst: Active session.
+    :return: ``(True, data_rows)`` when the bulk insert worked. After the
+        fallback, ``(status, {"success": [...], "failed": [...]})`` where
+        ``status`` is ``True`` if at least one row was written, so check
+        ``failed`` too, and ``False`` if none was.
     """
+    if not isinstance(data_rows, Collection):
+        data_rows = list(data_rows)
+    models = {type(r) for r in data_rows}
     try:
-        session_inst.add_all(data_rows)
-        await session_inst.commit()
-        await a_invalidate_written(session_inst, *{type(r) for r in data_rows})
+        async with a_write_scope(session_inst, *models, rows=data_rows):
+            session_inst.add_all(data_rows)
 
         return True, data_rows
 
@@ -165,7 +174,7 @@ async def insert_data_rows(data_rows, session_inst: AsyncSession):
             "bit taxing, so please consider your payload to the DB"
         )
 
-        await session_inst.rollback()
+        await a_undo_write(session_inst)
         processed_rows, failed_rows = [], []
         for row in data_rows:
             success, processed_row = await write_row(
@@ -179,7 +188,7 @@ async def insert_data_rows(data_rows, session_inst: AsyncSession):
         if processed_rows:
             status = True
         else:
-            status = (False,)
+            status = False
         return status, {"success": processed_rows, "failed": failed_rows}
 
 
@@ -213,7 +222,8 @@ async def get_row(
     backend = active_backend(
         use_cache
         and not (selectin and select_in_keys)
-        and not (lazy and lazy_load_keys)
+        and not (lazy and lazy_load_keys),
+        session_inst,
     )
     if backend:
         namespace = namespace_for(model)
@@ -303,7 +313,8 @@ async def get_rows(
         use_cache
         and stmnt is None
         and not (selectin and select_in_keys)
-        and not (lazy and lazy_load_keys)
+        and not (lazy and lazy_load_keys),
+        session_inst,
     )
     if backend:
         namespace = namespace_for(model)
@@ -517,22 +528,28 @@ async def get_rows_within_id_list(
     pk_field: str = "id",
 ):
     """
+    Retrieves rows from the database whose primary key is within the provided
+    list.
 
-    :param id_str_list:
-    :param session_inst:
-    :param model:
-    :param pk_field:
-    :return:
+    Unlike ``sync.get_rows_within_id_list``, which returns a list, the rows
+    come back as a ``ScalarResult``: call ``.all()`` for a list. It can be
+    read only once.
+
+    :param id_str_list: List of primary key values to fetch.
+    :param session_inst: SQLModel AsyncSession instance.
+    :param model: SQLModel class representing the table.
+    :param pk_field: Name of the primary key field (default: "id").
+    :return: Tuple[bool, ScalarResult[SQLModel]]: ``True`` if rows were found,
+        ``False`` otherwise (including an empty input list), and the rows.
     """
-    stmnt = select(model).where(getattr(model, pk_field).in_(id_str_list))
-    results = await session_inst.exec(stmnt)
-
-    if results:
-        success = True
-    else:
-        success = False
-
-    return success, results
+    # The rows have to be read to know whether there are any, so hand them
+    # back in a fresh result of the same type. SQLAlchemy's own ``select``
+    # makes ``exec`` return a ``Result``, which can be frozen.
+    stmnt = sa_select(model).where(getattr(model, pk_field).in_(id_str_list))
+    frozen = (await session_inst.exec(stmnt)).freeze()
+    rows = frozen().unique().scalars().all()
+    results = frozen.with_new_rows([(row,) for row in rows])().scalars()
+    return len(rows) > 0, results
 
 
 async def delete_rows_within_id_list(
@@ -594,22 +611,23 @@ async def delete_rows_within_id_list(
     deleted_at = soft_delete_timestamp() if soft else None
     deleted = 0
     try:
-        for chunk in chunked(id_str_list, chunk_size):
-            if soft:
-                stmnt = soft_delete_statement(
-                    model, pk_field, chunk, deleted_at, deleted_by
-                )
-            else:
-                stmnt = delete(model).where(getattr(model, pk_field).in_(chunk))
-            result = await session_inst.exec(stmnt)
-            deleted += max(result.rowcount, 0)
-        await session_inst.commit()
+        async with a_write_scope(session_inst, model):
+            for chunk in chunked(id_str_list, chunk_size):
+                if soft:
+                    stmnt = soft_delete_statement(
+                        model, pk_field, chunk, deleted_at, deleted_by
+                    )
+                else:
+                    stmnt = delete(model).where(
+                        getattr(model, pk_field).in_(chunk)
+                    )
+                result = await session_inst.exec(stmnt)
+                deleted += max(result.rowcount, 0)
     except Exception as e:
-        await session_inst.rollback()
+        await a_undo_write(session_inst)
         logger.error(f"Failed to bulk delete rows: {type(e)}, {e}")
         raise
 
-    await a_invalidate_written(session_inst, model)
     return True, deleted
 
 
@@ -655,21 +673,20 @@ async def bulk_update_rows(
     validate_update_columns(model, data)
     updated = 0
     try:
-        for chunk in chunked(id_str_list, chunk_size):
-            stmnt = (
-                update(model)
-                .where(getattr(model, pk_field).in_(chunk))
-                .values(**data)
-            )
-            result = await session_inst.exec(stmnt)
-            updated += max(result.rowcount, 0)
-        await session_inst.commit()
+        async with a_write_scope(session_inst, model):
+            for chunk in chunked(id_str_list, chunk_size):
+                stmnt = (
+                    update(model)
+                    .where(getattr(model, pk_field).in_(chunk))
+                    .values(**data)
+                )
+                result = await session_inst.exec(stmnt)
+                updated += max(result.rowcount, 0)
     except Exception as e:
-        await session_inst.rollback()
+        await a_undo_write(session_inst)
         logger.error(f"Failed to bulk update rows: {type(e)}, {e}")
         raise
 
-    await a_invalidate_written(session_inst, model)
     return True, updated
 
 
@@ -697,16 +714,15 @@ async def delete_row(
         pass
     else:
         try:
-            await session_inst.delete(row)
-            await session_inst.commit()
-            await a_invalidate_written(session_inst, model)
+            async with a_write_scope(session_inst, model):
+                await session_inst.delete(row)
             success = True
         except Exception as e:
             logger.error(
                 f"Failed to delete data row. Please see error messages here: "
                 f"{type(e), e, e.args}"
             )
-            await session_inst.rollback()
+            await a_undo_write(session_inst)
 
     return success
 
@@ -764,15 +780,13 @@ async def bulk_upsert_mappings(
         index_elements=[getattr(model, x) for x in pk_fields],
         set_={k: getattr(stmnt.excluded, k) for k in set_columns},
     )
-    results = (
-        await session_inst.scalars(
-            stmnt.returning(model),
-            execution_options={"populate_existing": True},
-        )
-    ).all()
-
-    await session_inst.commit()
-    await a_invalidate_written(session_inst, model)
+    async with a_write_scope(session_inst, model):
+        results = (
+            await session_inst.scalars(
+                stmnt.returning(model),
+                execution_options={"populate_existing": True},
+            )
+        ).all()
 
     return True, results
 
@@ -785,13 +799,19 @@ async def update_row(
     pk_field: str = "id",
 ):
     """
+    Update fields of one row, found by primary key.
 
-    :param id_str:
-    :param data:
-    :param session_inst:
-    :param model:
-    :param pk_field:
-    :return:
+    A database error is logged and returned, never raised, so check the first
+    value. A value that cannot be assigned raises, and then none of ``data`` is
+    left on the row; other pending changes are kept.
+
+    :param id_str: Primary key value to look up.
+    :param data: Mapping of attribute name to new value.
+    :param session_inst: Active session.
+    :param model: SQLModel class representing the table.
+    :param pk_field: Primary key field name (default: "id").
+    :return: ``(True, row)`` on success, ``(False, None)`` when no row has
+        that key, or ``(False, row)`` when the update was rejected.
     """
     success = False
     stmnt = select(model).where(getattr(model, pk_field) == id_str)
@@ -800,14 +820,17 @@ async def update_row(
     row = results.one_or_none()
 
     if row:
-        [setattr(row, k, v) for k, v in data.items()]
+        assigned = False
         try:
-            session_inst.add(row)
-            await session_inst.commit()
-            await a_invalidate_written(session_inst, model)
+            async with a_write_scope(session_inst, model):
+                assign(row, data, session_inst)
+                assigned = True
+                session_inst.add(row)
             success = True
         except Exception as e:
-            await session_inst.rollback()
+            if not assigned:
+                raise
+            await a_undo_write(session_inst)
             logger.error(
                 f"Updating the data row failed. See error messages: "
                 f"{type(e), e, e.args}"
@@ -837,15 +860,18 @@ async def get_change_history(
     """
     stmnt = history_select(model, id_str)
     try:
-        conn = await session_inst.connection(bind_arguments={"mapper": model})
-        result = await conn.execute(stmnt)
-        return True, [dict(r) for r in result.mappings().all()]
+        async with a_savepoint(session_inst, model):
+            conn = await session_inst.connection(
+                bind_arguments={"mapper": model}
+            )
+            result = await conn.execute(stmnt)
+            return True, [dict(r) for r in result.mappings().all()]
     except Exception as e:
         logger.error(
             f"Reading change history failed. See error message: "
             f"{type(e), e, e.args}"
         )
-        await session_inst.rollback()
+        await a_undo_write(session_inst)
         return False, []
 
 
