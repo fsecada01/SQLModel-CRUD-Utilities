@@ -68,6 +68,20 @@ def get_sql_dialect_import(dialect: str):
 
 # Callers may set SQL_DIALECT only while importing the package.
 _IMPORT_DIALECT = os.environ.get("SQL_DIALECT")
+_DOTENV_UNSET = object()
+_DOTENV_DIALECT: Any = _DOTENV_UNSET
+
+
+def _get_dotenv_dialect() -> str | None:
+    global _DOTENV_DIALECT
+    if _DOTENV_DIALECT is _DOTENV_UNSET:
+        dotenv_path = find_dotenv(usecwd=True)
+        _DOTENV_DIALECT = (
+            dotenv_values(dotenv_path).get("SQL_DIALECT")
+            if dotenv_path
+            else None
+        )
+    return _DOTENV_DIALECT
 
 
 def upsert(model: Any):
@@ -76,16 +90,13 @@ def upsert(model: Any):
 
     The dialect comes from the ``SQL_DIALECT`` environment variable as it was
     when the package was imported, else as it is now, else from that one key
-    of the nearest ``.env`` file. ``os.environ`` is never changed.
+    of the nearest ``.env`` file found from the current working directory
+    (cached after the first lookup). ``os.environ`` is never changed.
 
     :param model: SQLModel table class.
     :raises ValueError: See ``get_sql_dialect_import``.
     """
-    dialect = (
-        _IMPORT_DIALECT
-        or get_val("SQL_DIALECT")
-        or dotenv_values(find_dotenv()).get("SQL_DIALECT")
-    )
+    dialect = _IMPORT_DIALECT or get_val("SQL_DIALECT") or _get_dotenv_dialect()
     return get_sql_dialect_import(dialect)(model)
 
 
